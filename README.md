@@ -146,7 +146,11 @@ published only after the driver's own release gates pass. It builds and tests
 the extension with that driver tag on Linux amd64/arm64 and macOS arm64. Only if
 every platform passes does it move the pin to that tag, tag this repository and
 publish the archives. It skips a version that is already released and never
-moves the pin backwards or past a deliberately newer pin. The release commits
+moves the pin backwards or past a deliberately newer pin. If any part of a run
+fails (finding the release, any platform's build or tests, or publishing), it
+opens an issue labeled `driver-release-failure` that links the run and names
+the failed jobs and steps. Later failures of the same release comment on that
+issue, and the next run that completes without failures closes it. The release commits
 its version (`EXTENSION_VERSION` and the extension's `Version()`) together with
 any pin move, and tags that commit. As a result, the tagged source, its archives
 and registry builds of it all report the release version; development builds
