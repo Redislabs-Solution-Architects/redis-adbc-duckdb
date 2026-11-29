@@ -5,6 +5,8 @@ name: Driver release
 # builds and tests the matching extension on every platform and, only if all
 # of them pass, pins that driver and publishes an extension release with the
 # same version. Extension-only fixes can still be released by hand (vX.Y.Z-N).
+# A failed run opens (or comments on) a GitHub issue; the next run that
+# completes without failures closes it.
 on:
   schedule:
     - cron: '17 11 * * *'
@@ -142,3 +144,90 @@ jobs:
             echo "open a pull request to duckdb/community-extensions that sets"
             echo "\`extensions/redis_adbc/description.yml\` to \`extension.version: '${TAG#v}'\` and \`repo.ref: $target\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Failures must not go unnoticed: any failed job (finding the release, any
+  # platform's build or tests, or publishing) opens an issue for that release,
+  # or comments on its open issue when the same release fails again. A run that
+  # completes without failures closes every open failure issue. Issues are
+  # public, so they link to the run and name failed jobs and steps, and never
+  # copy logs, which can contain test infrastructure details.
+  report:
+    needs: [resolve, build, publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      LABEL: driver-release-failure
+      TAG: ${{ needs.resolve.outputs.tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
+      RESOLVE: ${{ needs.resolve.result }}
+      BUILD: ${{ needs.build.result }}
+      PUBLISH: ${{ needs.publish.result }}
+    steps:
+      - name: Open, update or close the release failure issue
+        run: |
+          check_title='Driver release check failed'
+          if [ -n "$TAG" ]; then title="Extension release for driver $TAG failed"; else title=$check_title; fi
+          run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          run="[Driver release run $GITHUB_RUN_NUMBER, attempt $GITHUB_RUN_ATTEMPT]($run_url)"
+          issues=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100" \
+            --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
+
+          # Closes the open failure issues titled $1 (all of them when $1 is empty).
+          close_issues() {
+            local open open_title
+            while IFS=$'\t' read -r open open_title; do
+              if [ -n "$open" ] && { [ -z "$1" ] || [ "$open_title" = "$1" ]; }; then
+                gh issue close "$open" --comment "$2" < /dev/null
+                echo "Closed #$open: $open_title" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$issues"
+          }
+
+          failed=false
+          for result in "$RESOLVE" "$BUILD" "$PUBLISH"; do
+            if [ "$result" = failure ]; then failed=true; fi
+          done
+
+          if [ "$failed" = true ]; then
+            failures=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '
+              .jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+              | "- [\(.name)](\(.html_url))"
+                + ([.steps[]? | select(.conclusion == "failure") | "`\(.name)`"] | if length > 0 then ": " + join(", ") else "" end)')
+            if [ -n "$TAG" ]; then
+              intro="The automated extension release for driver [$TAG](https://github.com/redis/redis-adbc-driver/releases/tag/$TAG) (\`$COMMIT\`) failed in $run."
+            else
+              intro="The automated driver release check failed in $run, before it chose a driver release to build."
+            fi
+            body="$intro
+
+          Failed jobs and steps:
+          ${failures:-- See the run for details.}
+
+          The extension is released only after it passes on every platform. The next nightly run tries again, and this issue closes automatically when a run completes without failures. After fixing the cause on \`main\`, run the \`Driver release\` workflow manually to retry sooner."
+
+            number=$(awk -F '\t' -v title="$title" '$2 == title && !found { found = $1 } END { if (found) print found }' <<< "$issues")
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "$body"
+              echo "Commented on failure issue #$number: $title" >> "$GITHUB_STEP_SUMMARY"
+            else
+              if ! gh api "repos/$GH_REPO/labels/$LABEL" --silent 2> /dev/null; then
+                gh label create "$LABEL" --color B60205 --description 'An automated driver release run failed'
+              fi
+              url=$(gh issue create --title "$title" --label "$LABEL" --body "$body")
+              number=${url##*/}
+              echo "Opened failure issue #$number: $title" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            # The check itself worked this time; only the release of $TAG is failing.
+            if [ "$RESOLVE" = success ]; then
+              close_issues "$check_title" "The release check passed in $run. The failure of driver $TAG is tracked in #$number."
+            fi
+          elif [ "$PUBLISH" = success ]; then
+            close_issues '' "$run released [$TAG]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG), embedding driver $TAG."
+          else
+            close_issues '' "$run completed without failures and found no driver release left to build; its summary says why."
+          fi
