@@ -5,8 +5,9 @@ name: Driver release
 # builds and tests the matching extension on every platform and, only if all
 # of them pass, pins that driver and publishes an extension release with the
 # same version. Extension-only fixes can still be released by hand (vX.Y.Z-N).
-# A failed run opens (or comments on) a GitHub issue; the next run that
-# completes without failures closes it.
+# Each run also keeps an issue open for the latest release until the DuckDB
+# community registry serves it. A failed run opens (or comments on) a GitHub
+# issue; the next run that completes without failures closes it.
 on:
   schedule:
     - cron: '17 11 * * *'
@@ -68,10 +69,14 @@ jobs:
   build:
     needs: resolve
     if: needs.resolve.outputs.tag != ''
-    # The called workflow's release-only publish job declares contents: write;
-    # its build jobs stay read-only through that workflow's top-level permissions.
+    # Every job of the called workflow must fit within this grant, even those
+    # that skip here: its release-only publish job declares contents: write and
+    # its nightly-only report job actions: read and issues: write. Its build
+    # jobs stay read-only through that workflow's top-level permissions.
     permissions:
+      actions: read
       contents: write
+      issues: write
     uses: ./.github/workflows/duckdb-extension.yml
     with:
       driver_ref: ${{ needs.resolve.outputs.tag }}
@@ -133,26 +138,138 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           target=$(git rev-parse HEAD)
-          notes="Standalone \`redis_adbc\` extension for DuckDB 2.0.0 embedding [Redis ADBC driver $TAG](https://github.com/redis/redis-adbc-driver/releases/tag/$TAG) (\`$COMMIT\`).
+          notes="Standalone \`redis_adbc\` extension for DuckDB 2.0.1 embedding [Redis ADBC driver $TAG](https://github.com/redis/redis-adbc-driver/releases/tag/$TAG) (\`$COMMIT\`).
 
           Built and tested on Linux amd64/arm64 and macOS arm64 by [this run]($RUN_URL). Archives are unsigned: load them with \`duckdb -unsigned\` and verify the adjacent SHA-256 files. \`INSTALL redis_adbc FROM community\` is updated separately through the DuckDB community registry."
           gh release create "$TAG" dist/*.tar.gz dist/*.sha256 --target "$target" \
             --title "$TAG: embeds Redis ADBC driver $TAG" --notes "$notes"
-          {
-            echo "### Community registry"
-            echo "Released $TAG at \`$target\`. To ship it through \`INSTALL redis_adbc FROM community\`,"
-            echo "open a pull request to duckdb/community-extensions that sets"
-            echo "\`extensions/redis_adbc/description.yml\` to \`extension.version: '${TAG#v}'\` and \`repo.ref: $target\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Released $TAG at \`$target\`. The registry job tracks its community registry update." >> "$GITHUB_STEP_SUMMARY"
+
+  # INSTALL redis_adbc FROM community serves the registry's build of the commit
+  # that the duckdb/community-extensions entry names, so each release needs a
+  # pull request there. Every run compares that entry with the latest extension
+  # release, published by this workflow or by hand. Until the registry has built
+  # and deployed that release or a newer commit, an issue labeled
+  # community-registry tracks the pull request, with the entry to submit. A
+  # newer release supersedes the issue, and the run that finds the registry
+  # deployed closes it. An issue closed by hand stays closed.
+  registry:
+    needs: [resolve, build, publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      LABEL: community-registry
+      REGISTRY: duckdb/community-extensions
+      ENTRY: extensions/redis_adbc/description.yml
+    steps:
+      - name: Track the community registry update for the latest release
+        run: |
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.]+)?$ ]] || { echo "unexpected latest release tag: $tag" >&2; exit 1; }
+          version=${tag#v}
+          driver="v${BASH_REMATCH[1]}"
+          target=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          [[ "$target" =~ ^[0-9a-f]{40}$ ]] || { echo "cannot resolve $tag" >&2; exit 1; }
+          entry=$(gh api "repos/$REGISTRY/contents/$ENTRY?ref=main" -H 'Accept: application/vnd.github.raw')
+          ref=$(sed -nE 's/^  ref: ([0-9a-f]{40}).*/\1/p' <<< "$entry")
+          listed=$(sed -nE "s/^  version: '?([^' ]+)'?.*/\1/p" <<< "$entry")
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "cannot read repo.ref from $REGISTRY $ENTRY" >&2; exit 1; }
+
+          # The entry includes the release when it names the release commit or a
+          # descendant. It is served once the registry's push build of the commit
+          # that last changed the entry has completed all its deploy jobs.
+          if [ "$ref" = "$target" ]; then position=identical; else position=$(gh api "repos/$GH_REPO/compare/$target...$ref" --jq .status); fi
+          deployed=false
+          if [ "$position" = identical ] || [ "$position" = ahead ]; then
+            change=$(gh api "repos/$REGISTRY/commits?path=$ENTRY&sha=main&per_page=1" --jq '.[0].sha')
+            merge=$(gh api "repos/$REGISTRY/commits/$change/pulls" --jq '[.[] | select(.merged_at != null)][0].merge_commit_sha // empty')
+            build=$(gh api "repos/$REGISTRY/actions/workflows/build.yml/runs?head_sha=${merge:-$change}&event=push&per_page=1" \
+              --jq '.workflow_runs[0] | select(. != null) | "\(.id)\t\(.status)\t\(.html_url)"')
+            IFS=$'\t' read -r build_id build_status build_url <<< "$build"
+            if [ -n "$build_id" ]; then
+              deploys=$(gh api --paginate "repos/$REGISTRY/actions/runs/$build_id/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.name | startswith("deploy / Deploy")) | .conclusion // "pending"')
+              if [ "$build_status" = completed ] && [ -n "$deploys" ] && ! grep -qvx success <<< "$deploys"; then deployed=true; fi
+            fi
+          fi
+
+          run="[Driver release run $GITHUB_RUN_NUMBER]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+          title="Update the community registry to $tag"
+          issues=$(gh api --paginate "repos/$GH_REPO/issues?state=all&labels=$LABEL&per_page=100" \
+            --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.state)\t\(.title)"')
+
+          # Closes open registry issues other than #$1 with comment $2.
+          close_issues() {
+            local open state open_title
+            while IFS=$'\t' read -r open state open_title; do
+              if [ -n "$open" ] && [ "$state" = open ] && [ "$open" != "$1" ]; then
+                gh issue close "$open" --comment "$2" < /dev/null
+                echo "Closed #$open: $open_title" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$issues"
+          }
+
+          if [ "$deployed" = true ]; then
+            echo "The community registry serves $tag: its entry names \`$ref\` (version '$listed'), deployed by $build_url." >> "$GITHUB_STEP_SUMMARY"
+            close_issues '' "The community registry now serves $tag: [its entry](https://github.com/$REGISTRY/blob/main/$ENTRY) names \`$ref\` (\`version: '$listed'\`), and [its build]($build_url) deployed it. Checked by $run."
+            exit 0
+          fi
+          if [ "$position" = identical ] || [ "$position" = ahead ]; then
+            # Merged; the registry's build is still running, or failed to deploy.
+            echo "The registry entry names \`$ref\`, which includes $tag, but its build has not deployed it: ${build_url:-no build found for the change}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          number=$(awk -F '\t' -v title="$title" '$3 == title && !found { found = $1 } END { if (found) print found }' <<< "$issues")
+          if [ -z "$number" ]; then
+            # The current entry, with the release's version, commit and guide link.
+            proposed=$(sed -E \
+              -e "s/^(  version: ).*/\1'$version'/" \
+              -e "s/^(  ref: )[0-9a-f]{40}/\1$target/" \
+              -e "s#(/blob/)[0-9a-f]{40}/#\1$target/#g" \
+              -e "s/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)? embeds Redis ADBC driver v[0-9]+\.[0-9]+\.[0-9]+/$version embeds Redis ADBC driver $driver/" \
+              <<< "$entry")
+            body="Extension [$tag]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag) is released, but the DuckDB community registry still builds \`$ref\` (\`version: '$listed'\`), so \`INSTALL redis_adbc FROM community\` doesn't install $tag yet.
+
+          To ship it, open a pull request to [$REGISTRY](https://github.com/$REGISTRY) that updates [\`$ENTRY\`](https://github.com/$REGISTRY/blob/main/$ENTRY):
+
+          - \`extension.version: '$version'\`
+          - \`repo.ref: $target\`
+
+          The entry below is the registry's current entry with that version and commit, and the matching version sentence and guide link. Commit the submitted entry here too, as \`registry/description.yml\`.
+
+          <details><summary>Proposed <code>description.yml</code></summary>
+
+          \`\`\`yaml
+          $proposed
+          \`\`\`
+
+          </details>
+
+          The registry's CI and review decide when the build is published. The \`Driver release\` workflow checks the registry daily and closes this issue once the registry has built and deployed $tag or a newer commit. A newer extension release supersedes this issue."
+            if ! gh api "repos/$GH_REPO/labels/$LABEL" --silent 2> /dev/null; then
+              gh label create "$LABEL" --color 0E8A16 --description 'A release waits for its DuckDB community registry update'
+            fi
+            url=$(gh issue create --title "$title" --label "$LABEL" --body "$body")
+            number=${url##*/}
+            echo "Opened registry issue #$number: $title" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "The registry entry names \`$ref\` (version '$listed'), $position relative to $tag (\`$target\`). Tracked in #$number." >> "$GITHUB_STEP_SUMMARY"
+          close_issues "$number" "Superseded by #$number: the registry should move straight to $tag."
 
   # Failures must not go unnoticed: any failed job (finding the release, any
   # platform's build or tests, or publishing) opens an issue for that release,
-  # or comments on its open issue when the same release fails again. A run that
-  # completes without failures closes every open failure issue. Issues are
-  # public, so they link to the run and name failed jobs and steps, and never
-  # copy logs, which can contain test infrastructure details.
+  # or comments on its open issue when the same release fails again. A failed
+  # registry check on its own gets its own issue. A run that completes without
+  # failures closes every open failure issue. Issues are public, so they link to
+  # the run and name failed jobs and steps, and never copy logs, which can
+  # contain test infrastructure details.
   report:
-    needs: [resolve, build, publish]
+    needs: [resolve, build, publish, registry]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
@@ -167,21 +284,24 @@ jobs:
       RESOLVE: ${{ needs.resolve.result }}
       BUILD: ${{ needs.build.result }}
       PUBLISH: ${{ needs.publish.result }}
+      REGISTRY_CHECK: ${{ needs.registry.result }}
     steps:
       - name: Open, update or close the release failure issue
         run: |
           check_title='Driver release check failed'
+          registry_title='Community registry check failed'
           if [ -n "$TAG" ]; then title="Extension release for driver $TAG failed"; else title=$check_title; fi
           run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           run="[Driver release run $GITHUB_RUN_NUMBER, attempt $GITHUB_RUN_ATTEMPT]($run_url)"
           issues=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100" \
             --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
 
-          # Closes the open failure issues titled $1 (all of them when $1 is empty).
+          # Closes the open failure issues titled $1 (all of them when $1 is
+          # empty), except any titled $3.
           close_issues() {
             local open open_title
             while IFS=$'\t' read -r open open_title; do
-              if [ -n "$open" ] && { [ -z "$1" ] || [ "$open_title" = "$1" ]; }; then
+              if [ -n "$open" ] && { [ -z "$1" ] || [ "$open_title" = "$1" ]; } && [ "$open_title" != "${3-}" ]; then
                 gh issue close "$open" --comment "$2" < /dev/null
                 echo "Closed #$open: $open_title" >> "$GITHUB_STEP_SUMMARY"
               fi
@@ -192,13 +312,22 @@ jobs:
           for result in "$RESOLVE" "$BUILD" "$PUBLISH"; do
             if [ "$result" = failure ]; then failed=true; fi
           done
+          # With the release itself in order, a failed registry check gets its own issue.
+          if [ "$failed" = false ] && [ "$REGISTRY_CHECK" = failure ]; then
+            title=$registry_title
+            failed=true
+          fi
 
           if [ "$failed" = true ]; then
             failures=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '
               .jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
               | "- [\(.name)](\(.html_url))"
                 + ([.steps[]? | select(.conclusion == "failure") | "`\(.name)`"] | if length > 0 then ": " + join(", ") else "" end)')
-            if [ -n "$TAG" ]; then
+            next="The extension is released only after it passes on every platform. The next nightly run tries again, and this issue closes automatically when a run completes without failures. After fixing the cause on \`main\`, run the \`Driver release\` workflow manually to retry sooner."
+            if [ "$title" = "$registry_title" ]; then
+              intro="The community registry check failed in $run, so the registry update for the latest extension release may be untracked."
+              next="The next nightly run checks again, and this issue closes automatically when a run completes without failures. After fixing the cause on \`main\`, run the \`Driver release\` workflow manually to check sooner."
+            elif [ -n "$TAG" ]; then
               intro="The automated extension release for driver [$TAG](https://github.com/redis/redis-adbc-driver/releases/tag/$TAG) (\`$COMMIT\`) failed in $run."
             else
               intro="The automated driver release check failed in $run, before it chose a driver release to build."
@@ -208,7 +337,7 @@ jobs:
           Failed jobs and steps:
           ${failures:-- See the run for details.}
 
-          The extension is released only after it passes on every platform. The next nightly run tries again, and this issue closes automatically when a run completes without failures. After fixing the cause on \`main\`, run the \`Driver release\` workflow manually to retry sooner."
+          $next"
 
             number=$(awk -F '\t' -v title="$title" '$2 == title && !found { found = $1 } END { if (found) print found }' <<< "$issues")
             if [ -n "$number" ]; then
@@ -222,9 +351,22 @@ jobs:
               number=${url##*/}
               echo "Opened failure issue #$number: $title" >> "$GITHUB_STEP_SUMMARY"
             fi
-            # The check itself worked this time; only the release of $TAG is failing.
-            if [ "$RESOLVE" = success ]; then
-              close_issues "$check_title" "The release check passed in $run. The failure of driver $TAG is tracked in #$number."
+            if [ "$title" = "$registry_title" ]; then
+              # Only the registry check failed; the release part of the run worked.
+              if [ "$PUBLISH" = success ]; then
+                done_comment="$run released [$TAG]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG), embedding driver $TAG."
+              else
+                done_comment="$run found no driver release left to build; its summary says why."
+              fi
+              close_issues '' "$done_comment Its community registry check failed, which is tracked in #$number." "$registry_title"
+            else
+              # The check itself worked this time; only the release of $TAG is failing.
+              if [ "$RESOLVE" = success ]; then
+                close_issues "$check_title" "The release check passed in $run. The failure of driver $TAG is tracked in #$number."
+              fi
+              if [ "$REGISTRY_CHECK" = success ]; then
+                close_issues "$registry_title" "The community registry check passed in $run."
+              fi
             fi
           elif [ "$PUBLISH" = success ]; then
             close_issues '' "$run released [$TAG]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$TAG), embedding driver $TAG."

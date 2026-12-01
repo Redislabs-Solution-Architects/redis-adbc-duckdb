@@ -4,9 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Nightly runs test the latest upstream driver main; pushes, pull requests
-  # and releases build the pinned driver/ submodule. driver-release.yml calls
-  # this workflow to build each new driver release on every platform.
+  # Nightly runs test the latest upstream driver main, and a failed nightly
+  # opens an issue (see the report job); pushes, pull requests and releases
+  # build the pinned driver/ submodule. driver-release.yml calls this workflow
+  # to build each new driver release on every platform.
   schedule:
     - cron: '47 9 * * *'
   release:
@@ -43,9 +44,13 @@ env:
 jobs:
   native:
     timeout-minutes: 60
+    outputs:
+      # The driver commit built. Every leg fetches main at its own start, so on
+      # a nightly run this is the commit of the leg that finished last.
+      driver: ${{ steps.driver.outputs.revision }}
     env:
-      # The pinned submodule matches the community registry's 2.0 source.
-      DUCKDB_TEST_VERSION: '2.0.0'
+      # The pinned submodule matches the community registry's 2.0.1 source.
+      DUCKDB_TEST_VERSION: '2.0.1'
       DUCKDB_VCPKG_COMMIT: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
       # Release builds carry their tag; every other build is a dev build.
       RELEASE_VERSION: ${{ inputs.release_version || github.event.release.tag_name || 'dev' }}
@@ -64,6 +69,7 @@ jobs:
           git submodule update --init --depth 1 driver duckdb extension-ci-tools
           git submodule update --init --recursive --depth 1 duckdb extension-ci-tools
       - name: Select driver revision
+        id: driver
         env:
           # An explicit input wins, including when another scheduled workflow calls this one.
           DRIVER_REF: ${{ inputs.driver_ref || (github.event_name == 'schedule' && 'main') || '' }}
@@ -73,6 +79,7 @@ jobs:
             git -C driver fetch --depth 1 origin "$DRIVER_REF"
             git -C driver checkout --detach FETCH_HEAD
           fi
+          echo "revision=$(git -C driver rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Driver under test: $(git -C driver rev-parse HEAD) (${DRIVER_REF:-pinned $(git rev-parse HEAD:driver)})" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Stamp extension release version
         if: env.RELEASE_VERSION != 'dev'
@@ -174,3 +181,72 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/*.sha256 --clobber
+
+  # The nightly build against driver main is the earliest warning that a driver
+  # change will break the next extension release, so its failures must not go
+  # unnoticed. A failed nightly opens an issue, or comments on the open one, and
+  # the next passing nightly closes it. Only scheduled runs of this workflow
+  # report: pushes, pull requests, releases and manual runs don't, and neither
+  # do calls from driver-release.yml, which pass driver_ref and report their own
+  # failures. Issues are public, so they link to the run and name failed jobs
+  # and steps, and never copy logs, which can contain test infrastructure details.
+  report:
+    needs: native
+    if: ${{ !cancelled() && github.event_name == 'schedule' && !inputs.driver_ref }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      LABEL: driver-main-nightly
+      NATIVE: ${{ needs.native.result }}
+      DRIVER: ${{ needs.native.outputs.driver }}
+    steps:
+      - name: Open, update or close the nightly failure issue
+        run: |
+          title='Nightly build against driver main failed'
+          run_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          run="[Nightly run $GITHUB_RUN_NUMBER, attempt $GITHUB_RUN_ATTEMPT]($run_url)"
+          if [[ "$DRIVER" =~ ^[0-9a-f]{40}$ ]]; then
+            driver="driver \`main\` at [\`${DRIVER:0:12}\`](https://github.com/redis/redis-adbc-driver/commit/$DRIVER)"
+          else
+            driver='driver `main` (no job recorded the commit)'
+          fi
+          issues=$(gh api --paginate "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100" \
+            --jq '.[] | select(.pull_request == null) | "\(.number)\t\(.title)"')
+
+          if [ "$NATIVE" = success ]; then
+            while IFS=$'\t' read -r open open_title; do
+              if [ -n "$open" ]; then
+                gh issue close "$open" --comment "$run passed against $driver." < /dev/null
+                echo "Closed #$open: $open_title" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$issues"
+            exit 0
+          fi
+
+          # Not cancelled and not a success, so a failure or a timeout.
+          failures=$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '
+            .jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+            | "- [\(.name)](\(.html_url))"
+              + ([.steps[]? | select(.conclusion == "failure") | "`\(.name)`"] | if length > 0 then ": " + join(", ") else "" end)')
+          body="The nightly build of the extension against the latest Redis ADBC driver \`main\` failed in $run, building $driver.
+
+          Failed jobs and steps:
+          ${failures:-- See the run for details.}
+
+          The \`Driver release\` workflow builds each new driver release the same way, so this failure can block the next extension release. Push, pull request and release builds use the pinned driver and are not affected. Each job's summary records the driver commit it built. This issue closes automatically after the next passing nightly run; re-running the run's failed jobs checks again against the current driver \`main\`."
+
+          number=$(awk -F '\t' -v title="$title" '$2 == title && !found { found = $1 } END { if (found) print found }' <<< "$issues")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+            echo "Commented on nightly failure issue #$number" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if ! gh api "repos/$GH_REPO/labels/$LABEL" --silent 2> /dev/null; then
+              gh label create "$LABEL" --color D93F0B --description 'The nightly build against driver main failed'
+            fi
+            url=$(gh issue create --title "$title" --label "$LABEL" --body "$body")
+            echo "Opened nightly failure issue #${url##*/}" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -10,17 +10,18 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
-Extension versions match the embedded driver release: `v0.0.31` embeds Redis
-ADBC driver `v0.0.31`. There are three ways to install it:
+Extension versions match the embedded driver release: `v0.0.32` embeds Redis
+ADBC driver `v0.0.32`. There are three ways to install it:
 
 - **Community registry.** `INSTALL redis_adbc FROM community; LOAD redis_adbc;`
-  installs the registry's DuckDB 2.0 build of the commit its entry names, where
+  installs the registry's DuckDB 2.0.1 build of the commit its entry names, where
   a build exists for your exact engine and platform. Each release needs a
   registry update; see [Community registry](#community-registry).
 - **[GitHub releases](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/releases).**
-  Versioned, checksummed unsigned binaries for DuckDB 2.0.0 on Linux amd64/arm64
-  and macOS arm64. Load them with unsigned extensions enabled
-  (`duckdb -unsigned`).
+  Versioned, checksummed unsigned binaries for Linux amd64/arm64 and macOS
+  arm64, each for the exact DuckDB version in its name: 2.0.1 for releases after
+  `v0.0.32`, 2.0.0 for `v0.0.32` and earlier. Load them with unsigned extensions
+  enabled (`duckdb -unsigned`).
 - **From source**, for local development. Load the built file the same way.
 
 **Recommended Redis configuration:** Redis Search (Query Engine) enabled
@@ -31,9 +32,11 @@ see [server requirements](https://github.com/redis/redis-adbc-driver/blob/main/d
 
 ## DuckDB 2.0 build
 
-This submission targets DuckDB **2.0**, using the community registry's exact
-source commit `d54cbbe3df17e8e5ce68312f483b4155836112aa` and its
-`v2.0-cyanoptera` extension tools. The registry descriptor's `repo.ref` selects
+This submission targets DuckDB **2.0.1**, the latest DuckDB release, using the
+community registry's exact source commit
+`8d78114e90a53823803660bf821f6073ac87da8c` (`v2.0.1`) and its `v2.0-cyanoptera`
+extension tools (`c551a048`). The `duckdb` and `extension-ci-tools` submodules
+pin those exact commits. The registry descriptor's `repo.ref` selects
 its published source; repository migration requires a registry descriptor update. See [community submission #3157](https://github.com/duckdb/community-extensions/pull/3157).
 
 Requires CMake, Ninja or Make, a C/C++17 compiler, Python 3, and network access
@@ -47,7 +50,7 @@ git clone https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb.git
 cd redis-adbc-duckdb
 git submodule update --init --depth 1 driver duckdb extension-ci-tools
 git submodule update --init --recursive --depth 1 duckdb extension-ci-tools
-OVERRIDE_GIT_DESCRIBE=v2.0.0 GEN=ninja make release
+OVERRIDE_GIT_DESCRIBE=v2.0.1 GEN=ninja make release
 ```
 
 Output: `build/release/extension/redis_adbc/redis_adbc.duckdb_extension`.
@@ -65,7 +68,7 @@ For a quick build against an existing DuckDB checkout:
 ```sh
 cmake -S /path/to/duckdb -B build/duckdb -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DOVERRIDE_GIT_DESCRIBE=v2.0.0 \
+  -DOVERRIDE_GIT_DESCRIBE=v2.0.1 \
   -DDUCKDB_EXTENSION_CONFIGS="$PWD/extension_config.cmake" \
   -DBUILD_UNITTESTS=OFF -DBUILD_SHELL=OFF -DEXTENSION_STATIC_BUILD=OFF
 cmake --build build/duckdb --target redis_adbc_loadable_extension
@@ -131,7 +134,10 @@ The `driver` submodule pins the exact Redis ADBC source used for both the embedd
 archive and runtime fixtures, and follows the latest completed driver release.
 Push, pull request and release builds always use the pin. The nightly scheduled
 run instead builds and tests the latest upstream driver `main`, so a driver
-change that breaks the extension shows up before it is released. Its `dev`
+change that breaks the extension shows up before it is released. A failed
+nightly opens an issue labeled `driver-main-nightly` that links the run and
+names the driver commit and the failed jobs and steps. Later failures comment
+on it, and the next passing nightly closes it. Its `dev`
 artifacts are not release artifacts; `DRIVER_REVISION` records the driver
 commit actually built. A manual run can test another driver branch or tag
 through the `driver_ref` input. The source
@@ -162,21 +168,33 @@ archive includes engine/platform, extension and driver revisions, and an
 adjacent SHA-256 checksum.
 
 `INSTALL redis_adbc FROM community` is built separately by the DuckDB community
-registry from the commit its entry names. After each automated release, the
-workflow summary lists the `ref` and `version` for the registry pull request.
-The upstream Query.Farm `adbc_scanner` integration remains in the driver repo.
+registry from the commit its entry names, so each release also needs a registry
+pull request; see [Community registry](#community-registry). The upstream Query.Farm `adbc_scanner` integration remains in the driver repo.
 
 Upstream extraction and migration review: [redis-adbc-driver #489](https://github.com/redis/redis-adbc-driver/pull/489).
 
 ## Community registry
 
 The `duckdb/community-extensions` entry `extensions/redis_adbc/description.yml`
-names this repository and the exact commit the registry builds for DuckDB 2.0
+names this repository and the exact commit the registry builds for DuckDB 2.0.1
 (`repo.ref`). [registry/description.yml](registry/description.yml) mirrors the
 latest submitted entry. Each extension release needs a pull request there that
-sets `extension.version` and `repo.ref` to the values listed in the
-`Driver release` run summary. The registry's own CI and review then decide when
-the new build is published. The `v0.0.31` update is
-[duckdb/community-extensions#3815](https://github.com/duckdb/community-extensions/pull/3815);
-until it is merged and published, `INSTALL redis_adbc FROM community` serves the
-earlier build of `ca18955`, which embeds a pre-release driver revision.
+sets `extension.version` and `repo.ref` to the release version and its tagged
+commit. The registry's own CI and review then decide when the new build is
+published.
+
+The daily `Driver release` workflow tracks this step for the latest extension
+release, whether the workflow or a person published it. While the registry
+entry names an older commit, an issue titled "Update the community registry to
+vX.Y.Z" and labeled `community-registry` stays open, with the full entry to
+submit. The workflow closes it once the registry's build of an entry that
+includes the release has deployed, and a newer release supersedes it. An issue
+closed by hand stays closed. If the check itself fails, the run opens a
+"Community registry check failed" issue labeled `driver-release-failure`.
+
+The registry currently serves `v0.0.31` (`055dfaa`, merged in
+[duckdb/community-extensions#3815](https://github.com/duckdb/community-extensions/pull/3815)).
+Because `v0.0.31` predates version stamping, DuckDB reports that build's version
+as `v0.1.0`. The `v0.0.32` update (`be51560`) is
+[duckdb/community-extensions#3853](https://github.com/duckdb/community-extensions/pull/3853),
+and `registry/description.yml` mirrors it.
