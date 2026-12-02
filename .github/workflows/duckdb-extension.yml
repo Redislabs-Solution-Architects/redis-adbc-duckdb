@@ -133,6 +133,48 @@ jobs:
       - name: Stop test Redis
         if: always() && runner.os == 'Linux'
         run: make -C driver/go redis-down
+      # Redis Flex checks for redis_adbc_scan(..., flex := true), which selects
+      # the embedded driver's experimental adbc.redis.flex mode. They run after
+      # the RAM cluster is removed, so the runner hosts one Redis Software
+      # cluster at a time, in its own Compose project. flex-setup.sh applies
+      # and verifies 4x QPF and adds REDIS_FLEX_URI and SSL_CERT_FILE to the
+      # job environment.
+      #
+      # These checks block releases like every other step. The extension
+      # documents flex := true, and driver-release.yml publishes only after
+      # every leg passes, so a driver release that breaks Flex reads is not
+      # published, and its failure opens an issue.
+      - name: Start disposable Redis Software Flex database
+        if: runner.os == 'Linux'
+        env:
+          COMPOSE_PROJECT_NAME: redis-adbc-duckdb-flex
+        run: bash driver/go/flex-setup.sh
+      - name: Run DuckDB 2.0 Redis Flex CLI checks
+        if: runner.os == 'Linux'
+        env:
+          REDIS_ADBC_EXTENSION: ${{ github.workspace }}/build/release/extension/redis_adbc/redis_adbc.duckdb_extension
+          REDIS_ADBC_LIBRARY: ${{ github.workspace }}/driver/go/build/libadbc_driver_redis.so
+          REDIS_DUCKDB_CLI: ${{ github.workspace }}/build/release/duckdb
+        run: |
+          set -o pipefail
+          source driver/go/build/flex-test.env
+          # Only the Flex database is up; skip the RAM scenarios.
+          unset REDIS_URI
+          label='Redis Flex (experimental, `flex := true`)'
+          if python duckdb-extension/verify_cli.py | tee "$RUNNER_TEMP/redis-flex-cli.log"; then
+            echo "$label: $(tail -n 1 "$RUNNER_TEMP/redis-flex-cli.log")" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$label: CLI checks failed; see the step log." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Stop test Redis Flex
+        if: always() && runner.os == 'Linux'
+        env:
+          COMPOSE_PROJECT_NAME: redis-adbc-duckdb-flex
+        working-directory: driver/go
+        run: |
+          docker compose --profile flex stop redis-flex
+          docker compose --profile flex rm -f redis-flex
       - name: Compiler cache statistics
         if: always()
         run: |

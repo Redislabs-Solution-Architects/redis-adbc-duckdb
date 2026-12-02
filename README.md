@@ -166,7 +166,13 @@ python duckdb-extension/verify_cli.py
 
 The CLI harness checks 13 runtime scenarios, physical column types and every
 value in 10,003 rows against the matching 2.0 engine. CI runs it on Linux
-amd64/arm64 and builds/tests the extension offline on macOS arm64. It does not
+amd64/arm64 and builds/tests the extension offline on macOS arm64. After the
+RAM checks, each Linux leg removes that cluster, starts a fresh Flex database
+with `flex-setup.sh` in its own Compose project, runs the 7 Flex scenarios and
+records the result in the job summary. Pull requests run the Linux amd64 leg
+only. The Flex checks block releases like every other check: the extension
+documents `flex := true`, so a driver release that breaks Flex reads is not
+published, and the failed release opens an issue. The harness does not
 depend on the availability of a matching Python DuckDB wheel. The separate
 `duckdb-extension/test/test_native.py` tests can also be run when a Python DuckDB wheel matching
 the extension's engine version is available.
