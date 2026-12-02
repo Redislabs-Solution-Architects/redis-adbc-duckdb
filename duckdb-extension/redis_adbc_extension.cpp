@@ -33,7 +33,12 @@ struct RedisError {
   }
   void Check(AdbcStatusCode status) {
     if (status != ADBC_STATUS_OK) {
-      throw IOException("redis_adbc: %s", value.message ? value.message : "ADBC operation failed");
+      string message = value.message ? value.message : "ADBC operation failed";
+      // The driver names its own option; DuckDB callers select it with flex.
+      if (message.find("adbc.redis.flex=true") != string::npos) {
+        message += " (pass flex := true to redis_adbc_scan)";
+      }
+      throw IOException("redis_adbc: %s", message);
     }
   }
 };
@@ -49,13 +54,19 @@ struct RedisSession {
   bool connection_created = false;
   bool statement_created = false;
 
-  void Open(const string &uri, const string &query) {
+  void Open(const string &uri, const string &query, bool flex) {
     RedisError error;
     error.Check(AdbcDriverRedisInit(ADBC_VERSION_1_1_0, &driver, &error.value));
     error.Check(driver.DatabaseNew(&database, &error.value));
     database_created = true;
     error.Check(driver.DatabaseSetOption(&database, "uri", uri.c_str(), &error.value));
     error.Check(driver.DatabaseSetOption(&database, "adbc.redis.stream_results", "true", &error.value));
+    if (flex) {
+      // The driver's experimental Redis Software Flex mode. Tables created in
+      // that mode need it on every open, so schema discovery and execution
+      // both set it.
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.flex", "true", &error.value));
+    }
     error.Check(driver.DatabaseInit(&database, &error.value));
     error.Check(driver.ConnectionNew(&connection, &error.value));
     connection_created = true;
@@ -88,6 +99,7 @@ struct RedisSession {
 struct RedisBindData : TableFunctionData {
   string uri;
   string query;
+  bool flex = false;
   vector<LogicalType> types;
   vector<string> names;
 };
@@ -112,16 +124,21 @@ unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInpu
   if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
     throw InvalidInputException("redis_adbc_scan URI and query must not be NULL");
   }
+  auto flex = input.named_parameters.find("flex");
+  if (flex != input.named_parameters.end() && flex->second.IsNull()) {
+    throw InvalidInputException("redis_adbc_scan flex must not be NULL");
+  }
   auto result = make_uniq<RedisBindData>();
   result->uri = input.inputs[0].GetValue<string>();
   result->query = input.inputs[1].GetValue<string>();
+  result->flex = flex != input.named_parameters.end() && BooleanValue::Get(flex->second);
   if (result->uri.compare(0, 8, "redis://") != 0 && result->uri.compare(0, 9, "rediss://") != 0) {
     throw InvalidInputException("redis_adbc_scan requires a redis:// or rediss:// URI");
   }
   RedisError error;
   error.Check(RedisDuckDBValidateReadQuery(result->query.c_str(), &error.value));
   RedisSession session;
-  session.Open(result->uri, result->query);
+  session.Open(result->uri, result->query, result->flex);
   ArrowSchemaWrapper schema;
   error.Check(session.driver.StatementExecuteSchema(&session.statement, &schema.arrow_schema, &error.value));
   ArrowTableSchema table;
@@ -140,7 +157,7 @@ unique_ptr<GlobalTableFunctionState> RedisInit(ClientContext &context, TableFunc
   CheckExternalAccess(context);
   auto &bind = input.bind_data->Cast<RedisBindData>();
   auto result = make_uniq<RedisScanState>();
-  result->session.Open(bind.uri, bind.query);
+  result->session.Open(bind.uri, bind.query, bind.flex);
   RedisError error;
   int64_t affected = -1;
   error.Check(result->session.driver.StatementExecuteQuery(&result->session.statement,
@@ -202,6 +219,11 @@ void RedisScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 void LoadRedis(ExtensionLoader &loader) {
   TableFunction scan("redis_adbc_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR},
                      RedisScan, RedisBind, RedisInit, RedisInitLocal);
+#ifdef REDIS_ADBC_DUCKDB_V2
+  scan.GetSignature().AddKeywordOnly("flex", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+#else
+  scan.named_parameters["flex"] = LogicalType::BOOLEAN;
+#endif
   scan.projection_pushdown = false;
   scan.filter_pushdown = false;
   loader.RegisterFunction(scan);

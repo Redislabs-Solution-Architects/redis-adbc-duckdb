@@ -21,10 +21,47 @@ SELECT * FROM redis_adbc_scan('https://localhost', 'SELECT 1');
 ----
 requires a redis
 
+# The experimental Redis Flex opt-in is a keyword-only BOOLEAN, checked before connecting.
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := NULL);
+----
+flex must not be NULL
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := 'maybe');
+----
+Could not convert
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', true);
+----
+No function matches
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flexible := true);
+----
+Invalid named parameter "flexible"
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'DROP TABLE forbidden', flex := true);
+----
+exactly one SELECT
+
+# The embedded driver accepts the option; the scan then fails only because nothing listens.
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', flex := true);
+----
+connection refused
+
 statement ok
 SET enable_external_access=false;
 
 statement error
 SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1');
+----
+enable_external_access
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := true);
 ----
 enable_external_access
