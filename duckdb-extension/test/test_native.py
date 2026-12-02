@@ -54,8 +54,35 @@ def data(uri):
                 cur.execute(f'DROP TABLE public."{name}"')
 
 
-def scan(db, uri, sql, prefix="SELECT * FROM", suffix=""):
-    return db.execute(f"{prefix} redis_adbc_scan(?, ?) {suffix}", [uri, sql])
+@pytest.fixture
+def flex_uri():
+    value = os.environ.get("REDIS_FLEX_URI")
+    if not value:
+        pytest.skip("set REDIS_FLEX_URI to a disposable Redis Software Flex database with Search")
+    return value
+
+
+@pytest.fixture
+def flex_data(flex_uri):
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    name = "duckdb_flex_" + uuid.uuid4().hex
+    db_kwargs = {"uri": flex_uri, "adbc.redis.flex": "true"}
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            batch = pa.table({
+                "id": pa.array(range(2003), type=pa.int64()),
+                "label": [None if i % 17 == 0 else f"row-{i}-é" for i in range(2003)],
+            })
+            cur.adbc_ingest(name, batch, mode="create")
+            try:
+                yield name, batch
+            finally:
+                cur.execute(f'DROP TABLE public."{name}"')
+
+
+def scan(db, uri, sql, prefix="SELECT * FROM", suffix="", flex=False):
+    option = ", flex := true" if flex else ""
+    return db.execute(f"{prefix} redis_adbc_scan(?, ?{option}) {suffix}", [uri, sql])
 
 
 def test_streamed_values_and_types(db, uri, data):
@@ -103,6 +130,24 @@ def test_select_cte_and_prepared_reexecution(db, uri):
     db.execute(f"PREPARE q AS SELECT * FROM redis_adbc_scan({quoted_uri}, 'SELECT 42 AS n')")
     assert db.execute("EXECUTE q").fetchall() == [(42,)]
     assert db.execute("EXECUTE q").fetchall() == [(42,)]
+
+
+def test_flex_mode_reads_flex_tables(db, flex_uri, flex_data):
+    name, expected = flex_data
+    query = f"SELECT * FROM public.{name}"
+    actual = scan(db, flex_uri, query + " ORDER BY id", flex=True).to_arrow_table()
+    assert actual.to_pylist() == expected.to_pylist()
+    assert scan(db, flex_uri, query, "SELECT count(*), sum(id) FROM", flex=True).fetchall() == [(2003, 2003 * 2002 // 2)]
+    assert scan(db, flex_uri, query, "SELECT label FROM", "WHERE id=42", flex=True).fetchall() == [("row-42-é",)]
+    # Flex-mode tables need the opt-in on every open.
+    with pytest.raises(duckdb.Error, match="pass flex := true to redis_adbc_scan"):
+        scan(db, flex_uri, query).fetchall()
+
+
+@pytest.mark.parametrize("value,error", [("NULL", "flex must not be NULL"), ("'maybe'", "Could not convert")])
+def test_invalid_flex_option(db, value, error):
+    with pytest.raises(duckdb.Error, match=error):
+        db.execute(f"SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := {value})").fetchall()
 
 
 def test_external_access_disabled(db):

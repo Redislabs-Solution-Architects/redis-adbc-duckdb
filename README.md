@@ -81,8 +81,9 @@ required symbols as configured by its extension build tools.
 ## Behavior and limits
 
 - Requires Redis Search, including for constant queries. Redis Cloud, Redis
-  Software and Redis 8.x with Search are supported by the driver; Redis Flex,
-  Valkey and Redis 7.2 derivatives are unsupported.
+  Software and Redis 8.x with Search are supported by the driver; Valkey and
+  Redis 7.2 derivatives are unsupported. Redis Flex is unsupported by default;
+  Redis Software Flex has an experimental opt-in (see [Redis Flex](#redis-flex-experimental)).
 - The query must be exactly one SELECT. SELECT CTEs and set operations work;
   DDL, DML, transaction commands, and scripts are rejected before connecting.
   The Redis driver's parser and supported SQL determine accepted syntax.
@@ -103,6 +104,34 @@ required symbols as configured by its extension build tools.
   can appear in DuckDB query history/profiling. Use client parameters and Redis
   ACLs appropriate to the data. `enable_external_access=false` rejects scans.
 
+## Redis Flex (experimental)
+
+`flex := true` selects the embedded driver's experimental Redis Software Flex
+mode (`adbc.redis.flex=true`) for both schema discovery and execution:
+
+```sql
+SELECT * FROM redis_adbc_scan(
+    'rediss://user:password@localhost:12000/0',
+    'SELECT id, country FROM public.orders WHERE id > 100',
+    flex := true
+);
+```
+
+- The default is unchanged. Tables created in the driver's Flex mode need
+  `flex := true` on every scan; without it the scan fails and names the option.
+- The mode is the driver's experimental stopgap, validated on Redis Software
+  Flex only; Redis Cloud Flex is unvalidated. It requires RESP3, plain NUMERIC
+  and TAG Search support, and `noeviction`.
+- Each connection creates and deletes a uniquely named probe index and a
+  temporary HASH before reading, so the ACL user needs those permissions as
+  well as read access.
+- Filtering, sorting and aggregation that Search on Flex can't serve run in the
+  driver, so broad reads cost more than on a RAM database; no performance
+  parity is claimed.
+
+See the driver's [Flex stopgap](https://github.com/redis/redis-adbc-driver/blob/main/docs/redis-flex-stopgap.md)
+for its scope, server requirements and validation.
+
 ## Tests
 
 Use disposable Redis Software with active, verified 4x QPF; tests create and drop unique tables.
@@ -120,6 +149,20 @@ bash driver/go/software-setup.sh --exec python "$PWD/duckdb-extension/verify_cli
 
 Use `.dylib` for the fixture library on macOS. Offline argument-validation
 SQLLogicTests are in `test/sql/redis_adbc.test` and run through `make test`.
+
+The Flex checks run when `REDIS_FLEX_URI` names a disposable Redis Software
+Flex database with active, verified 4x QPF, such as the one
+`driver/go/flex-setup.sh` creates. They seed a table in the driver's Flex mode
+and read it with `flex := true`. Set `REDIS_URI` as well to run both sets:
+
+```sh
+make -C driver/go build
+(cd driver/go && ./flex-setup.sh) && source driver/go/build/flex-test.env
+REDIS_DUCKDB_CLI="$PWD/build/release/duckdb" \
+REDIS_ADBC_EXTENSION="$PWD/build/release/extension/redis_adbc/redis_adbc.duckdb_extension" \
+REDIS_ADBC_LIBRARY="$PWD/driver/go/build/libadbc_driver_redis.so" \
+python duckdb-extension/verify_cli.py
+```
 
 The CLI harness checks 13 runtime scenarios, physical column types and every
 value in 10,003 rows against the matching 2.0 engine. CI runs it on Linux
