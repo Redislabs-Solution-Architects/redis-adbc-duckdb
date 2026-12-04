@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import uuid
+from itertools import batched
 
 import adbc_driver_manager.dbapi
 import pyarrow as pa
@@ -192,6 +193,8 @@ def unmanaged_tables():
                 with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
                     with foreign.cursor() as foreign_cur:
                         foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
+
+
 def driver_detects_flex(library, uri):
     """Whether a connection that leaves adbc.redis.flex unset uses Flex mode.
 
@@ -244,6 +247,68 @@ def flex():
                 cur.execute(f"DROP TABLE public.{name}")
 
 
+def flex_table_modes():
+    """Read an application index as an unmanaged foreign index in Flex mode.
+
+    The application writes its HASHes and its own Search index with redis-py,
+    which works with every driver (v0.0.32 can't create unmanaged collections
+    in Flex mode: its row-discovery index has a TAG NOINDEX field, which Flex
+    disk indexes reject). Live tables are refused in Flex mode.
+    """
+    uri = os.environ["REDIS_FLEX_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    index = "duckdb_flex_app_" + suffix
+    prefix = f"duckdb:flex:app:{suffix}:"
+    run = cli_runner()
+    app = application_client(uri)
+    detects = driver_detects_flex(library, uri)
+    foreign_kwargs = {"uri": uri, "adbc.redis.flex": "true",
+                      "adbc.redis.foreign_indexes_mode": "unmanaged", "adbc.redis.foreign_indexes": "true"}
+
+    # Create the index first, so each HSET is indexed as it is written.
+    app.execute_command("FT.CREATE", index, "ON", "HASH", "PREFIX", 1, prefix, "SCHEMA", "id", "NUMERIC")
+    try:
+        writes = app.pipeline(transaction=False)
+        for i in range(ROWS):
+            writes.hset(f"{prefix}{i}", mapping={"id": i, **({} if i % 17 == 0 else {"label": f"row-{i}-é"})})
+        writes.execute()
+        table = f"SELECT * FROM redis_foreign.{index}"
+        source = f"redis_adbc_scan({literal(uri)}, {literal(table)}, flex := true, foreign_indexes := 'unmanaged')"
+        schema = run(f"DESCRIBE SELECT * FROM {source}")
+        assert [(row[0], row[1]) for row in schema] == [("id", "BIGINT"), ("label", "VARCHAR")], schema
+        rows = run(f"SELECT * FROM {source} ORDER BY id")
+        assert rows == [[str(i), "<NULL>" if i % 17 == 0 else f"row-{i}-é"] for i in range(ROWS)]
+        assert run(f"SELECT count(*),sum(id) FROM {source}") == [[str(ROWS), str(ROWS * (ROWS - 1) // 2)]]
+        # Scans read the application's HASHes, so a direct write shows in the next scan.
+        app.hset(f"{prefix}42", "label", "app-write")
+        lookup = literal(f"SELECT __key, label FROM redis_foreign.{index} WHERE __key = '{prefix}42'")
+        assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {lookup}, flex := true, foreign_indexes := 'unmanaged')") == [[f"{prefix}42", "app-write"]]
+        # redis_foreign needs the opt-in; the error names the DuckDB parameter.
+        run(f"SELECT count(*) FROM redis_adbc_scan({literal(uri)}, {literal(table)}, flex := true)",
+            error="pass foreign_indexes := 'unmanaged' to redis_adbc_scan")
+        if detects:
+            # The driver detects Flex at connect, so foreign_indexes alone reads the index.
+            unset = f"redis_adbc_scan({literal(uri)}, {literal(table)}, foreign_indexes := 'unmanaged')"
+            assert run(f"SELECT count(*) FROM {unset}") == [[str(ROWS)]]
+        # Live tables are refused in Flex mode, before any table is read: with
+        # flex := true, and also without it on drivers that detect Flex.
+        run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', flex := true, live_tables := true)",
+            error="Flex mode does not support live tables")
+        if detects:
+            run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', live_tables := true)",
+                error="Flex mode does not support live tables")
+        print(f"{8 if detects else 6} Flex table-mode CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+    finally:
+        # The application's HASHes and index go first, then the foreign registration.
+        for keys in batched(app.scan_iter(f"{prefix}*", count=1000), 1000):
+            app.delete(*keys)
+        app.execute_command("FT.DROPINDEX", index)
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
+            with foreign.cursor() as foreign_cur:
+                foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
+
+
 if __name__ == "__main__":
     if not os.environ.get("REDIS_URI") and not os.environ.get("REDIS_FLEX_URI"):
         raise SystemExit("set REDIS_URI, REDIS_FLEX_URI or both")
@@ -253,3 +318,4 @@ if __name__ == "__main__":
         unmanaged_tables()
     if os.environ.get("REDIS_FLEX_URI"):
         flex()
+        flex_table_modes()

@@ -143,8 +143,10 @@ SELECT * FROM redis_adbc_scan(
 - `live_tables := true` sets the driver's `adbc.redis.live_tables`. Register
   collections with the driver's `redis-adbc live register`, live SQL DDL or live
   Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/live-hash-tables.md).
-  The driver does not support live tables in Flex mode and rejects
-  `flex := true, live_tables := true`.
+  The driver does not support live tables in Flex mode. v0.0.32 rejects
+  `flex := true, live_tables := true`; drivers after v0.0.32 also reject
+  `live_tables := true` alone on a Flex database, because they detect Flex
+  when connecting.
 - `foreign_indexes := 'unmanaged'` sets `adbc.redis.foreign_indexes_mode=unmanaged`
   and `adbc.redis.foreign_indexes=true`. Each connection then discovers the
   application's HASH Search indexes and registers new ones in `redis_foreign`.
@@ -152,6 +154,10 @@ SELECT * FROM redis_adbc_scan(
   changed. If any discovered index already has a managed foreign copy, scans
   fail until that registration is dropped, because the driver does not switch
   modes. See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/unmanaged-tables.md).
+- In Flex mode, `flex := true, foreign_indexes := 'unmanaged'` reads an
+  application's HASH Search index. v0.0.32 cannot create unmanaged tables in
+  Flex mode, because Flex rejects the `TAG NOINDEX` field of the row-discovery
+  index it creates; drivers after v0.0.32 can.
 - `'none'`, the default, leaves discovery off. The driver's managed
   foreign-index mode is not offered: it copies the HASHes of every newly
   discovered index when a connection opens, and the copies need refreshes
@@ -223,7 +229,9 @@ Flex database with active, verified 4x QPF, such as the one
 `driver/go/flex-setup.sh` creates. They seed a table in the driver's Flex mode
 and read it with `flex := true`. They then scan it without the option and
 expect what the driver under test does: an error naming `flex := true` from
-v0.0.32 and earlier, and the same rows from drivers that detect Flex. Set
+v0.0.32 and earlier, and the same rows from drivers that detect Flex. Next,
+they write HASHes and a Search index with redis-py and read the index as an
+unmanaged foreign index. They also check that live tables are refused. Set
 `REDIS_URI` as well to run both sets:
 
 ```sh
@@ -251,7 +259,8 @@ RAM checks, each Linux leg removes that cluster and starts a fresh Flex
 database in its own Compose project. CI creates the cluster itself first,
 retrying until the node accepts the request, and then runs `flex-setup.sh`,
 which creates the database and verifies 4x QPF. The leg then runs the 7 Flex
-scenarios and records the result in the job summary. Pull requests run the Linux amd64 leg
+scenarios and the Flex table-mode scenarios, 6 with v0.0.32 and 8 with drivers
+that detect Flex, and records both results in the job summary. Pull requests run the Linux amd64 leg
 only. The Flex checks block releases like every other check: the extension
 documents `flex := true`, so a driver release that breaks Flex reads is not
 published, and the failed release opens an issue. The harness does not
