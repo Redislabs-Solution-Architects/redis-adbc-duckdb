@@ -96,9 +96,11 @@ required symbols as configured by its extension build tools.
   Each scan has one consumer thread and owns its connection. LIMIT/close and
   errors release the Arrow stream, statement, connection, and database.
 - DuckDB decimals have at most 38 digits. As in PostgreSQL, the driver returns
-  `sum()` and `avg()` over BIGINT as `NUMERIC(76,0)` and `NUMERIC(76,16)`, in
-  Arrow decimal256, and other `NUMERIC` results wider than 38 digits the same
-  way. The scan rejects these with an error that names the column and a cast.
+  `sum()` and `avg()` over BIGINT as `NUMERIC`. v0.0.32 declares them as
+  `NUMERIC(76,0)` and `NUMERIC(76,16)`, in Arrow decimal256, although they never
+  need more than 38 digits
+  ([redis/redis-adbc-driver#823](https://github.com/redis/redis-adbc-driver/issues/823)).
+  Other `NUMERIC` results wider than 38 digits also arrive as decimal256. The scan rejects these with an error that names the column and a cast.
   Cast in the Redis query: `CAST(sum(x) AS NUMERIC(38,0))` and
   `CAST(avg(x) AS NUMERIC(38,16))` are exact for BIGINT, including past its
   range. Alternatively, compute the aggregate in DuckDB.
@@ -256,8 +258,10 @@ container turns healthy, before the management API is ready. It then fails with
 from the container's current state.
 
 The CLI harness checks 13 managed-table scenarios against the matching 2.0
-engine. Next come 8 decimal-result scenarios: NUMERIC results wider than 38
-digits and the casts that read them. Then it checks 7 live-table and 6
+engine. Next come 9 decimal-result scenarios: NUMERIC results wider than 38
+digits and the casts that read them. The checks of `sum()` and `avg()` over
+BIGINT expect what the driver under test declares. A decimal256 result must be
+rejected with the hint; a decimal128 result must be read exactly. Then it checks 7 live-table and 6
 unmanaged-table scenarios, the latter including an unmanaged foreign index. The
 managed, live and unmanaged sets check physical column types and every value in
 10,003 rows. The live and unmanaged checks write application HASHes
