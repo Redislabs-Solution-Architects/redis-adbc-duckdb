@@ -144,11 +144,78 @@ jobs:
       # documents flex := true, and driver-release.yml publishes only after
       # every leg passes, so a driver release that breaks Flex reads is not
       # published, and its failure opens an issue.
+      #
+      # flex-setup.sh (in the pinned driver, and in driver main as of
+      # 2026-12-04) reads the bootstrap state once and requests the cluster
+      # once. The container turns healthy before its management API is ready.
+      # On GitHub runners the state read then gets no JSON, so no cluster is
+      # requested and the script times out after 4 minutes, or the one
+      # create_cluster request is refused (401 or 503). This step therefore
+      # creates the cluster first, as the driver's software-setup.sh does. It
+      # reads the state until it can, and it repeats the request only after a
+      # refusal and only while the node is still idle. flex-setup.sh then finds
+      # the cluster complete, and it creates and verifies the database as
+      # before. Drop the bootstrap once the pinned flex-setup.sh retries.
       - name: Start disposable Redis Software Flex database
         if: runner.os == 'Linux'
         env:
           COMPOSE_PROJECT_NAME: redis-adbc-duckdb-flex
-        run: bash driver/go/flex-setup.sh
+          FLEX_ADMIN_USER: admin@example.com
+        run: |
+          set -euo pipefail
+          # A fresh admin password per run; flex-setup.sh reads the same variables.
+          FLEX_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export FLEX_ADMIN_PASSWORD
+          echo "::add-mask::$FLEX_ADMIN_PASSWORD"
+          (cd driver/go && docker compose --profile flex up --detach --wait redis-flex)
+          api="https://localhost:${FLEX_API_PORT:-9443}/v1"
+          bootstrap_state() { # extra curl options...
+            local reply
+            reply=$(curl -sSk --max-time 10 "$@" "$api/bootstrap" 2>/dev/null) &&
+              jq -er '.bootstrap_status.state // empty' <<< "$reply" 2>/dev/null
+          }
+          # Before the cluster exists the API answers without credentials;
+          # afterwards it requires them.
+          state() { bootstrap_state || bootstrap_state -u "$FLEX_ADMIN_USER:$FLEX_ADMIN_PASSWORD"; }
+          requested= s=
+          for _ in $(seq 120); do
+            s=$(state) || s=
+            case $s in
+              completed) break ;;
+              failed)
+                curl -sSk -u "$FLEX_ADMIN_USER:$FLEX_ADMIN_PASSWORD" "$api/bootstrap" | jq .bootstrap_status >&2
+                exit 1
+                ;;
+              idle)
+                if [ -z "$requested" ]; then
+                  # The same cluster request as flex-setup.sh.
+                  if jq -n --arg user "$FLEX_ADMIN_USER" --arg pass "$FLEX_ADMIN_PASSWORD" '{
+                    action: "create_cluster",
+                    cluster: {name: "cluster.local"},
+                    node: {
+                      bigstore_enabled: true,
+                      paths: {
+                        persistent_path: "/var/opt/redislabs/persist",
+                        ephemeral_path: "/var/opt/redislabs/tmp",
+                        bigstore_path: "/var/opt/redislabs/flash"
+                      }
+                    },
+                    credentials: {username: $user, password: $pass}
+                  }' | curl -sSkf --max-time 30 -H 'Content-Type: application/json' -X POST "$api/bootstrap/create_cluster" -d @- >/dev/null; then
+                    requested=1
+                  else
+                    echo 'The node refused create_cluster; retrying while it is idle.' >&2
+                  fi
+                fi
+                ;;
+            esac
+            sleep 2
+          done
+          if [ "$s" != completed ]; then
+            echo "timed out waiting for the Flex cluster (last bootstrap state: ${s:-unreadable})" >&2
+            exit 1
+          fi
+          bash driver/go/flex-setup.sh
       - name: Run DuckDB 2.0 Redis Flex CLI checks
         if: runner.os == 'Linux'
         env:
