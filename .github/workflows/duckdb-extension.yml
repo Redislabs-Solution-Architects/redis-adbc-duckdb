@@ -135,9 +135,11 @@ jobs:
         if: always() && runner.os == 'Linux'
         run: make -C driver/go redis-down
       # Redis Flex checks for redis_adbc_scan(..., flex := true), which selects
-      # the embedded driver's experimental adbc.redis.flex mode. They run after
-      # the RAM cluster is removed, so the runner hosts one Redis Software
-      # cluster at a time, in its own Compose project. flex-setup.sh applies
+      # the embedded driver's experimental adbc.redis.flex mode, and for the
+      # table modes on Flex: an application index read as an unmanaged foreign
+      # index, and live tables refused. They run after the RAM cluster is
+      # removed, so the runner hosts one Redis Software cluster at a time, in
+      # its own Compose project. flex-setup.sh applies
       # and verifies 4x QPF and adds REDIS_FLEX_URI and SSL_CERT_FILE to the
       # job environment.
       #
@@ -230,7 +232,10 @@ jobs:
           unset REDIS_URI
           label='Redis Flex (experimental, `flex := true`)'
           if python duckdb-extension/verify_cli.py | tee "$RUNNER_TEMP/redis-flex-cli.log"; then
-            echo "$label: $(tail -n 1 "$RUNNER_TEMP/redis-flex-cli.log")" >> "$GITHUB_STEP_SUMMARY"
+            # One summary line per scenario set.
+            grep 'scenarios passed' "$RUNNER_TEMP/redis-flex-cli.log" | while IFS= read -r line; do
+              echo "$label: $line"
+            done >> "$GITHUB_STEP_SUMMARY"
           else
             echo "$label: CLI checks failed; see the step log." >> "$GITHUB_STEP_SUMMARY"
             exit 1
