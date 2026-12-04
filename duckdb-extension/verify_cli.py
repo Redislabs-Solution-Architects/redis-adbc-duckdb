@@ -118,10 +118,13 @@ def main():
 def decimal_results():
     """Remote NUMERIC results wider than DuckDB's 38-digit DECIMAL.
 
-    As in PostgreSQL, the driver returns sum(bigint) as NUMERIC(76,0) and
-    avg(bigint) as NUMERIC(76,16), in Arrow decimal256. The scan rejects them
-    with an error that names the column and a cast, and the casts it suggests
-    stay exact past the BIGINT range.
+    The scan rejects decimals wider than 38 digits with an error that names the
+    column and a cast, and the casts it suggests stay exact past the BIGINT
+    range. Whether sum(bigint) and avg(bigint) are that wide depends on the
+    driver under test. v0.0.32 declares them as NUMERIC(76,0) and
+    NUMERIC(76,16), in Arrow decimal256, and redis/redis-adbc-driver#823
+    proposes the at most 38 digits they can reach. So the checks ask the
+    fixture library, which CI builds from the same driver as the extension.
     """
     uri = os.environ["REDIS_URI"]
     library = os.environ["REDIS_ADBC_LIBRARY"]
@@ -132,16 +135,31 @@ def decimal_results():
     def scan(query):
         return f"redis_adbc_scan({literal(uri)}, {literal(query)})"
 
+    def expect(cur, query, column, integer):
+        """Check a driver-typed aggregate whose exact value is `integer`."""
+        declared = cur.adbc_execute_schema(query).field(0).type
+        if pa.types.is_decimal256(declared):
+            run(f"DESCRIBE SELECT * FROM {scan(query)}",
+                error=[f'column "{column}" is NUMERIC({declared.precision},{declared.scale})',
+                       f"CAST(... AS NUMERIC(38,{declared.scale}))"])
+        else:
+            assert pa.types.is_decimal128(declared), declared
+            duck = f"DECIMAL({declared.precision},{declared.scale})"
+            assert [row[:2] for row in run(f"DESCRIBE SELECT * FROM {scan(query)}")] == [[column, duck]]
+            value = f"{integer}.{'0' * declared.scale}" if declared.scale else str(integer)
+            assert run(f"SELECT * FROM {scan(query)}") == [[value]]
+        return declared
+
     with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.adbc_ingest(name, pa.table({"v": pa.array([big] * 3, type=pa.int64())}), mode="create")
             try:
-                run(f"SELECT * FROM {scan(f'SELECT sum(v) AS s FROM public.{name}')}",
+                run(f"SELECT * FROM {scan(f'SELECT CAST(v AS NUMERIC(76,0)) AS s FROM public.{name}')}",
                     error='redis_adbc_scan column "s" is NUMERIC(76,0), which the driver returns as Arrow decimal256 '
                           'and DuckDB cannot read: DuckDB decimals have at most 38 digits. Cast it in the Redis '
                           'query, for example CAST(... AS NUMERIC(38,0))')
-                run(f"DESCRIBE SELECT * FROM {scan(f'SELECT avg(v) AS a FROM public.{name}')}",
-                    error=['column "a" is NUMERIC(76,16)', "CAST(... AS NUMERIC(38,16))"])
+                sum_type = expect(cur, f"SELECT sum(v) AS s FROM public.{name}", "s", 3 * big)
+                avg_type = expect(cur, f"SELECT avg(v) AS a FROM public.{name}", "a", big)
                 # DuckDB decimals have at most 38 digits after the point, too.
                 run(f"SELECT * FROM {scan('SELECT CAST(1.5 AS NUMERIC(76,40)) AS x')}",
                     error=['column "x" is NUMERIC(76,40)', "CAST(... AS DOUBLE PRECISION)"])
@@ -154,7 +172,8 @@ def decimal_results():
                 assert run(f"SELECT * FROM {scan('SELECT CAST(CAST(1.5 AS NUMERIC(76,40)) AS DOUBLE PRECISION) AS x')}") == [["1.5"]]
                 # Narrower NUMERIC results need no cast.
                 assert run(f"SELECT * FROM {scan('SELECT CAST(1 AS NUMERIC(20,2)) AS x')}") == [["1.00"]]
-                print("8 decimal-result CLI scenarios passed")
+                print(f"9 decimal-result CLI scenarios passed; the driver returns sum(bigint) as {sum_type} "
+                      f"and avg(bigint) as {avg_type}")
             finally:
                 cur.execute(f"DROP TABLE public.{name}")
 
