@@ -104,6 +104,58 @@ required symbols as configured by its extension build tools.
   can appear in DuckDB query history/profiling. Use client parameters and Redis
   ACLs appropriate to the data. `enable_external_access=false` rejects scans.
 
+## Table modes
+
+The embedded driver has [three table modes](https://github.com/redis/redis-adbc-driver#how-tables-and-snapshots-work),
+which differ in who owns the HASHes and the Search index. Managed tables, and
+unmanaged tables registered through adoption or Arrow creation, need no option.
+Live HASH tables and unmanaged foreign indexes each have a keyword-only option:
+
+| Mode | HASHes / index owned by | Schema | Scan option |
+|---|---|---|---|
+| Managed (default) | Driver / driver | The table's schema, such as `public` | None |
+| Live HASH tables | Application / driver | `redis_live` or a named live schema | `live_tables := true` |
+| Unmanaged, registered | Application / application | The registration's schema | None |
+| Unmanaged foreign indexes | Application / application | `redis_foreign` | `foreign_indexes := 'unmanaged'` |
+
+```sql
+SELECT * FROM redis_adbc_scan(
+    'rediss://user:password@localhost:12000/0',
+    'SELECT __key, name FROM redis_live.users WHERE age > 30',
+    live_tables := true
+);
+
+SELECT * FROM redis_adbc_scan(
+    'rediss://user:password@localhost:12000/0',
+    'SELECT count(*) FROM redis_foreign."idx:users"',
+    foreign_indexes := 'unmanaged'
+);
+```
+
+- Both options apply to schema discovery and execution, and they combine.
+  Without its option, a scan of `redis_live` or `redis_foreign` fails and names
+  the option. Named live schemas need `live_tables := true` too.
+- Live and unmanaged scans read the application's current HASH values. They
+  have no managed statement snapshot, so concurrent application writes can
+  interleave with a scan. `__key` holds the original Redis key and is excluded
+  from `SELECT *`.
+- `live_tables := true` sets the driver's `adbc.redis.live_tables`. Register
+  collections with the driver's `redis-adbc live register`, live SQL DDL or live
+  Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/main/docs/live-hash-tables.md).
+  The driver does not support live tables in Flex mode and rejects
+  `flex := true, live_tables := true`.
+- `foreign_indexes := 'unmanaged'` sets `adbc.redis.foreign_indexes_mode=unmanaged`
+  and `adbc.redis.foreign_indexes=true`. Each connection then discovers the
+  application's HASH Search indexes and registers new ones in `redis_foreign`.
+  Registration writes driver metadata only; source HASHes and indexes are not
+  changed. If any discovered index already has a managed foreign copy, scans
+  fail until that registration is dropped, because the driver does not switch
+  modes. See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/main/docs/unmanaged-tables.md).
+- `'none'`, the default, leaves discovery off. The driver's managed
+  foreign-index mode is not offered: it copies the HASHes of every newly
+  discovered index when a connection opens, and the copies need refreshes
+  that a read-only scan cannot request.
+
 ## Redis Flex (experimental)
 
 `flex := true` selects the embedded driver's experimental Redis Software Flex
@@ -140,7 +192,7 @@ The extension reads through its embedded driver.
 
 ```sh
 make -C driver/go redis-up build
-python -m pip install pyarrow adbc-driver-manager
+python -m pip install pyarrow adbc-driver-manager redis
 REDIS_DUCKDB_CLI="$PWD/build/release/duckdb" \
 REDIS_ADBC_EXTENSION="$PWD/build/release/extension/redis_adbc/redis_adbc.duckdb_extension" \
 REDIS_ADBC_LIBRARY="$PWD/driver/go/build/libadbc_driver_redis.so" \
@@ -169,8 +221,12 @@ container turns healthy, before the management API is ready. It then fails with
 `curl: (22)` or `timed out waiting for the cluster`. Run it again: it continues
 from the container's current state.
 
-The CLI harness checks 13 runtime scenarios, physical column types and every
-value in 10,003 rows against the matching 2.0 engine. CI runs it on Linux
+The CLI harness checks 13 managed-table scenarios against the matching 2.0
+engine, then 7 live-table and 6 unmanaged-table scenarios, the latter including
+an unmanaged foreign index. Each set checks physical column types and every
+value in 10,003 rows. The live and unmanaged checks write application HASHes
+with redis-py, which trusts `SSL_CERT_FILE` (set by `software-setup.sh`), and
+afterwards remove their HASHes, indexes and registrations. CI runs it on Linux
 amd64/arm64 and builds/tests the extension offline on macOS arm64. After the
 RAM checks, each Linux leg removes that cluster and starts a fresh Flex
 database in its own Compose project. CI creates the cluster itself first,
