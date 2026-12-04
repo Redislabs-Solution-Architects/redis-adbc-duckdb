@@ -164,12 +164,19 @@ REDIS_ADBC_LIBRARY="$PWD/driver/go/build/libadbc_driver_redis.so" \
 python duckdb-extension/verify_cli.py
 ```
 
+`flex-setup.sh` requests the cluster only once, so it can stop just after the
+container turns healthy, before the management API is ready. It then fails with
+`curl: (22)` or `timed out waiting for the cluster`. Run it again: it continues
+from the container's current state.
+
 The CLI harness checks 13 runtime scenarios, physical column types and every
 value in 10,003 rows against the matching 2.0 engine. CI runs it on Linux
 amd64/arm64 and builds/tests the extension offline on macOS arm64. After the
-RAM checks, each Linux leg removes that cluster, starts a fresh Flex database
-with `flex-setup.sh` in its own Compose project, runs the 7 Flex scenarios and
-records the result in the job summary. Pull requests run the Linux amd64 leg
+RAM checks, each Linux leg removes that cluster and starts a fresh Flex
+database in its own Compose project. CI creates the cluster itself first,
+retrying until the node accepts the request, and then runs `flex-setup.sh`,
+which creates the database and verifies 4x QPF. The leg then runs the 7 Flex
+scenarios and records the result in the job summary. Pull requests run the Linux amd64 leg
 only. The Flex checks block releases like every other check: the extension
 documents `flex := true`, so a driver release that breaks Flex reads is not
 published, and the failed release opens an issue. The harness does not
