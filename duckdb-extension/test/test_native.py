@@ -199,6 +199,23 @@ def test_select_cte_and_prepared_reexecution(db, uri):
     assert db.execute("EXECUTE q").fetchall() == [(42,)]
 
 
+def driver_detects_flex(uri):
+    """Whether a connection that leaves adbc.redis.flex unset uses Flex mode.
+
+    Drivers that detect Search on Flex when connecting report the mode that a
+    connection uses. Earlier drivers, such as v0.0.32, don't know the
+    connection option.
+    """
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        try:
+            return conn.adbc_connection.get_option("adbc.redis.flex") == "true"
+        except adbc_driver_manager.Error as error:
+            if error.status_code != adbc_driver_manager.AdbcStatusCode.NOT_FOUND:
+                raise
+            return False
+
+
 def test_flex_mode_reads_flex_tables(db, flex_uri, flex_data):
     name, expected = flex_data
     query = f"SELECT * FROM public.{name}"
@@ -206,9 +223,13 @@ def test_flex_mode_reads_flex_tables(db, flex_uri, flex_data):
     assert actual.to_pylist() == expected.to_pylist()
     assert scan(db, flex_uri, query, "SELECT count(*), sum(id) FROM", flex=True).fetchall() == [(2003, 2003 * 2002 // 2)]
     assert scan(db, flex_uri, query, "SELECT label FROM", "WHERE id=42", flex=True).fetchall() == [("row-42-é",)]
-    # Flex-mode tables need the opt-in on every open.
-    with pytest.raises(duckdb.Error, match="pass flex := true to redis_adbc_scan"):
-        scan(db, flex_uri, query).fetchall()
+    if driver_detects_flex(flex_uri):
+        # Without the opt-in the driver detects Flex at connect.
+        assert scan(db, flex_uri, query + " ORDER BY id").to_arrow_table().to_pylist() == expected.to_pylist()
+    else:
+        # Earlier drivers need the opt-in on every open.
+        with pytest.raises(duckdb.Error, match="pass flex := true to redis_adbc_scan"):
+            scan(db, flex_uri, query).fetchall()
 
 
 @pytest.mark.parametrize("value,error", [("NULL", "flex must not be NULL"), ("'maybe'", "Could not convert")])
@@ -259,7 +280,7 @@ def test_unmanaged_tables_and_foreign_indexes(db, uri, app, unmanaged_data):
     ("foreign_indexes := NULL", "foreign_indexes must not be NULL"),
     ("foreign_indexes := 'managed'", "foreign_indexes must be 'none' or 'unmanaged'"),
     # The embedded driver receives live_tables and refuses it in Flex mode before dialing.
-    ("flex := true, live_tables := true", "experimental Flex mode does not support live tables"),
+    ("flex := true, live_tables := true", "Flex mode does not support live tables"),
 ])
 def test_invalid_table_mode_options(db, option, error):
     with pytest.raises(duckdb.Error, match=error):
