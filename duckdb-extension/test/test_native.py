@@ -306,6 +306,31 @@ def test_stream_error_then_successful_query(db, uri, data):
     assert scan(db, uri, "SELECT 42 AS n").fetchall() == [(42,)]
 
 
+def test_wide_decimal_names_the_column_and_a_cast(db, uri):
+    with pytest.raises(duckdb.NotImplementedException,
+                       match=r'column "x" is NUMERIC\(76,0\), .*decimal256.*CAST\(\.\.\. AS NUMERIC\(38,0\)\)'):
+        scan(db, uri, "SELECT CAST(1 AS NUMERIC(76,0)) AS x").fetchall()
+    # The rejected bind released its connection; the next scan works.
+    assert scan(db, uri, "SELECT CAST(1 AS NUMERIC(38,0)) AS x").fetchall() == [(decimal.Decimal(1),)]
+
+
+def test_prepared_statement_rejects_column_widened_past_38_digits(db, uri):
+    name = "duckdb_decimal_" + uuid.uuid4().hex
+    with adbc_driver_manager.dbapi.connect(driver=os.environ["REDIS_ADBC_LIBRARY"], db_kwargs={"uri": uri}, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE TABLE public.{name} (n numeric(38,0))")
+            try:
+                quoted_uri = "'" + uri.replace("'", "''") + "'"
+                db.execute(f"PREPARE wide_q AS SELECT * FROM redis_adbc_scan({quoted_uri}, 'SELECT * FROM public.{name}')")
+                cur.execute(f"DROP TABLE public.{name}")
+                cur.execute(f"CREATE TABLE public.{name} (n numeric(76,0))")
+                # Execution checks the new schema before DuckDB imports it.
+                with pytest.raises(duckdb.NotImplementedException, match=r'column "n" is NUMERIC\(76,0\)'):
+                    db.execute("EXECUTE wide_q").fetchall()
+            finally:
+                cur.execute(f"DROP TABLE public.{name}")
+
+
 def test_prepared_statement_detects_changed_schema(db, uri):
     name = "duckdb_schema_" + uuid.uuid4().hex
     with adbc_driver_manager.dbapi.connect(driver=os.environ["REDIS_ADBC_LIBRARY"], db_kwargs={"uri": uri}, autocommit=True) as conn:
