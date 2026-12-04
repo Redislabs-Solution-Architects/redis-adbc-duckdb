@@ -2,7 +2,8 @@
 
 Requires REDIS_DUCKDB_CLI, REDIS_ADBC_EXTENSION, REDIS_ADBC_LIBRARY and at least
 one of REDIS_URI (a Redis Software RAM database) and REDIS_FLEX_URI (a Redis
-Software Flex database, checked through the experimental flex := true mode).
+Software Flex database, read with flex := true, and without it as the driver
+under test allows).
 Uses disposable databases with Search and cleans up its uniquely named tables.
 """
 
@@ -94,8 +95,25 @@ def main():
                 cur.execute(f"DROP TABLE public.{name}")
 
 
+def driver_detects_flex(library, uri):
+    """Whether a connection that leaves adbc.redis.flex unset uses Flex mode.
+
+    Drivers that detect Search on Flex when connecting report the mode that a
+    connection uses. Earlier drivers, such as v0.0.32, don't know the
+    connection option, and their default mode refuses tables created in Flex
+    mode.
+    """
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        try:
+            return conn.adbc_connection.get_option("adbc.redis.flex") == "true"
+        except adbc_driver_manager.Error as error:
+            if error.status_code != adbc_driver_manager.AdbcStatusCode.NOT_FOUND:
+                raise
+            return False
+
+
 def flex():
-    """Read a table created in the driver's experimental Flex mode."""
+    """Read a table created in the driver's Flex mode."""
     uri = os.environ["REDIS_FLEX_URI"]
     library = os.environ["REDIS_ADBC_LIBRARY"]
     name = "duckdb_flex_" + uuid.uuid4().hex
@@ -114,8 +132,15 @@ def flex():
                 remote = literal(f"SELECT label, id FROM public.{name} WHERE id = 42")
                 assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {remote}, flex := true)") == [["row-42-é", "42"]]
                 assert run(f"PREPARE q AS SELECT count(*) FROM {source}; EXECUTE q; EXECUTE q") == [[str(ROWS)], [str(ROWS)]]
-                # Flex-mode tables need the opt-in on every open; the error names the DuckDB parameter.
-                run(f"SELECT count(*) FROM redis_adbc_scan({literal(uri)}, {literal(table)})", error="pass flex := true to redis_adbc_scan")
+                unset = f"redis_adbc_scan({literal(uri)}, {literal(table)})"
+                if driver_detects_flex(library, uri):
+                    # Without the opt-in the driver detects Flex at connect and
+                    # reads the table in Flex mode.
+                    check_fixture(run, unset)
+                else:
+                    # Earlier drivers need the opt-in on every open; the error
+                    # names the DuckDB parameter.
+                    run(f"SELECT count(*) FROM {unset}", error="pass flex := true to redis_adbc_scan")
                 run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1; DROP TABLE public.{name}', flex := true)", error="exactly one SELECT")
                 print(f"7 Flex CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
             finally:
