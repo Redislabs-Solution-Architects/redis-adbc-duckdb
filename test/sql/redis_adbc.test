@@ -53,6 +53,77 @@ SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'S
 ----
 connection refused
 
+# Live HASH tables are a keyword-only BOOLEAN opt-in, checked before connecting.
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', live_tables := NULL);
+----
+live_tables must not be NULL
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', live_tables := 'maybe');
+----
+Could not convert
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'DELETE FROM redis_live.users', live_tables := true);
+----
+exactly one SELECT
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', live_tables := true);
+----
+connection refused
+
+# The embedded driver receives the option: it refuses live tables in Flex mode before dialing.
+# Match the message of v0.0.32 ("experimental Flex mode ...") and later drivers.
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', flex := true, live_tables := true);
+----
+Flex mode does not support live tables
+
+# Foreign-index discovery is a keyword-only VARCHAR. Only the unmanaged mode,
+# which registers metadata and copies no HASHes, is offered.
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', foreign_indexes := NULL);
+----
+foreign_indexes must not be NULL
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', foreign_indexes := 'managed');
+----
+foreign_indexes must be 'none' or 'unmanaged'
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', foreign_indexes := 'UNMANAGED');
+----
+foreign_indexes must be 'none' or 'unmanaged'
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'DROP TABLE redis_foreign.idx', foreign_indexes := 'unmanaged');
+----
+exactly one SELECT
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', foreign_indexes := 'none');
+----
+connection refused
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', foreign_indexes := 'unmanaged');
+----
+connection refused
+
+# Unmanaged foreign indexes are compatible with Flex mode, and all three options combine.
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', flex := true, foreign_indexes := 'unmanaged');
+----
+connection refused
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', live_tables := true, foreign_indexes := 'unmanaged');
+----
+connection refused
+
 statement ok
 SET enable_external_access=false;
 
@@ -63,5 +134,10 @@ enable_external_access
 
 statement error
 SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := true);
+----
+enable_external_access
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', live_tables := true, foreign_indexes := 'unmanaged');
 ----
 enable_external_access

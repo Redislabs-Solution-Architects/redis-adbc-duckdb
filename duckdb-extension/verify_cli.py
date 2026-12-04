@@ -4,19 +4,24 @@ Requires REDIS_DUCKDB_CLI, REDIS_ADBC_EXTENSION, REDIS_ADBC_LIBRARY and at least
 one of REDIS_URI (a Redis Software RAM database) and REDIS_FLEX_URI (a Redis
 Software Flex database, read with flex := true, and without it as the driver
 under test allows).
-Uses disposable databases with Search and cleans up its uniquely named tables.
+On REDIS_URI it also reads the driver's live HASH and unmanaged tables, writing
+their application HASHes with redis-py (SSL_CERT_FILE names the TLS CA).
+Uses disposable databases with Search and cleans up its uniquely named tables,
+HASHes and indexes.
 """
 
 import csv
 import datetime
 import decimal
 import io
+import json
 import os
 import subprocess
 import uuid
 
 import adbc_driver_manager.dbapi
 import pyarrow as pa
+import redis
 
 ROWS = 10003
 
@@ -33,6 +38,19 @@ def fixture_table():
         "amount": pa.array([decimal.Decimal("123.45")] * ROWS, type=pa.decimal128(12, 2)),
         "day": pa.array([datetime.date(2026, 10, 20)] * ROWS, type=pa.date32()),
     })
+
+
+def keyed_fixture(prefix):
+    """The fixture rows with explicit keys for application-owned HASHes."""
+    return fixture_table().append_column("__key", pa.array([f"{prefix}{i}" for i in range(ROWS)]))
+
+
+def application_client(uri):
+    """A plain Redis client: the application side of live and unmanaged tables."""
+    options = {"decode_responses": True}
+    if uri.startswith("rediss://") and os.environ.get("SSL_CERT_FILE"):
+        options["ssl_ca_certs"] = os.environ["SSL_CERT_FILE"]
+    return redis.Redis.from_url(uri, **options)
 
 
 def cli_runner():
@@ -95,6 +113,85 @@ def main():
                 cur.execute(f"DROP TABLE public.{name}")
 
 
+def live_tables():
+    """Read a live HASH table: application-owned HASHes, driver-owned index."""
+    uri = os.environ["REDIS_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    name = "duckdb_live_" + suffix
+    prefix = f"duckdb:live:{suffix}:"
+    run = cli_runner()
+    app = application_client(uri)
+    db_kwargs = {"uri": uri, "adbc.redis.live_tables": "true"}
+
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.adbc_statement.set_options(**{"adbc.redis.ingest.live_source": json.dumps({"prefix": prefix})})
+            cur.adbc_ingest(name, keyed_fixture(prefix), mode="create", db_schema_name="redis_live")
+            table = f"SELECT * FROM redis_live.{name}"
+            source = f"redis_adbc_scan({literal(uri)}, {literal(table)}, live_tables := true)"
+            try:
+                check_fixture(run, source)
+                assert run(f"SELECT count(*),sum(id) FROM {source}") == [[str(ROWS), str(ROWS * (ROWS - 1) // 2)]]
+                remote = literal(f"SELECT __key, label FROM redis_live.{name} WHERE id = 42")
+                assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {remote}, live_tables := true)") == [[f"{prefix}42", "row-42-é"]]
+                # Scans read the application's HASHes, so a direct write shows in the next scan.
+                app.hset(f"{prefix}42", "label", "app-write")
+                assert run(f"SELECT label FROM {source} WHERE id=42") == [["app-write"]]
+                assert run(f"PREPARE q AS SELECT count(*) FROM {source}; EXECUTE q; EXECUTE q") == [[str(ROWS)], [str(ROWS)]]
+                # redis_live needs the opt-in; the error names the DuckDB parameter.
+                run(f"SELECT count(*) FROM redis_adbc_scan({literal(uri)}, {literal(table)})", error="pass live_tables := true to redis_adbc_scan")
+                run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'DELETE FROM redis_live.{name}', live_tables := true)", error="exactly one SELECT")
+                print(f"7 live-table CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+            finally:
+                # DELETE removes the application HASHes; DROP then unregisters the
+                # table and removes its driver-owned index.
+                cur.execute(f"DELETE FROM redis_live.{name}")
+                cur.execute(f"DROP TABLE redis_live.{name}")
+
+
+def unmanaged_tables():
+    """Read an unmanaged table, directly and as an unmanaged foreign index."""
+    uri = os.environ["REDIS_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    name = "duckdb_unmanaged_" + suffix
+    prefix = f"duckdb:unmanaged:{suffix}:"
+    index = name  # application-owned Search index
+    run = cli_runner()
+    app = application_client(uri)
+    foreign_kwargs = {"uri": uri, "adbc.redis.foreign_indexes_mode": "unmanaged", "adbc.redis.foreign_indexes": "true"}
+
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            # Creates the HASHes, an application index and an unmanaged registration.
+            cur.adbc_statement.set_options(**{"adbc.redis.ingest.unmanaged_source": json.dumps({"prefix": prefix, "index": index})})
+            cur.adbc_ingest(name, keyed_fixture(prefix), mode="create", db_schema_name="public")
+            table = f"SELECT * FROM public.{name}"
+            # A registered unmanaged table needs no scan option.
+            source = f"redis_adbc_scan({literal(uri)}, {literal(table)})"
+            try:
+                check_fixture(run, source)
+                assert run(f"SELECT count(*),sum(id) FROM {source}") == [[str(ROWS), str(ROWS * (ROWS - 1) // 2)]]
+                app.hset(f"{prefix}42", "label", "app-write")
+                assert run(f"SELECT label FROM {source} WHERE id=42") == [["app-write"]]
+                # The same application index, discovered and registered in redis_foreign.
+                count = literal(f"SELECT count(*) AS n FROM redis_foreign.{index}")
+                assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {count}, foreign_indexes := 'unmanaged')") == [[str(ROWS)]]
+                lookup = literal(f"SELECT __key, label FROM redis_foreign.{index} WHERE __key = '{prefix}42'")
+                assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {lookup}, foreign_indexes := 'unmanaged')") == [[f"{prefix}42", "app-write"]]
+                # redis_foreign needs the opt-in; the error names the DuckDB parameter.
+                run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {count})", error="pass foreign_indexes := 'unmanaged' to redis_adbc_scan")
+                print(f"6 unmanaged-table CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+            finally:
+                # DELETE removes the application HASHes and DROP the registration.
+                # The application index and its foreign registration go last.
+                cur.execute(f"DELETE FROM public.{name}")
+                cur.execute(f"DROP TABLE public.{name}")
+                app.execute_command("FT.DROPINDEX", index)
+                with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
+                    with foreign.cursor() as foreign_cur:
+                        foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
 def driver_detects_flex(library, uri):
     """Whether a connection that leaves adbc.redis.flex unset uses Flex mode.
 
@@ -152,5 +249,7 @@ if __name__ == "__main__":
         raise SystemExit("set REDIS_URI, REDIS_FLEX_URI or both")
     if os.environ.get("REDIS_URI"):
         main()
+        live_tables()
+        unmanaged_tables()
     if os.environ.get("REDIS_FLEX_URI"):
         flex()

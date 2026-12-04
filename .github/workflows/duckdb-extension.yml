@@ -94,7 +94,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'
-      - run: python -m pip install cmake ninja pyarrow adbc-driver-manager
+      # redis writes the application HASHes of the live and unmanaged table checks.
+      - run: python -m pip install cmake ninja pyarrow adbc-driver-manager redis
       - name: Enable the community registry's vcpkg toolchain
         if: matrix.runner == 'ubuntu-24.04'
         run: |

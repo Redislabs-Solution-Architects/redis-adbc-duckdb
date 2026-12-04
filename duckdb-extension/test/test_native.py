@@ -3,10 +3,14 @@
 REDIS_ADBC_EXTENSION=/absolute/path/redis_adbc.duckdb_extension \
 REDIS_ADBC_LIBRARY=/absolute/path/libadbc_driver_redis.so \
 REDIS_URI=rediss://default:<password>@localhost:6379/0 python -m pytest duckdb-extension/test -q
+
+Live HASH and unmanaged table tests write application HASHes with redis-py;
+SSL_CERT_FILE names the TLS CA.
 """
 
 import datetime
 import decimal
+import json
 import os
 import uuid
 
@@ -14,6 +18,7 @@ import adbc_driver_manager.dbapi
 import duckdb
 import pyarrow as pa
 import pytest
+import redis
 
 
 @pytest.fixture
@@ -80,9 +85,71 @@ def flex_data(flex_uri):
                 cur.execute(f'DROP TABLE public."{name}"')
 
 
-def scan(db, uri, sql, prefix="SELECT * FROM", suffix="", flex=False):
-    option = ", flex := true" if flex else ""
-    return db.execute(f"{prefix} redis_adbc_scan(?, ?{option}) {suffix}", [uri, sql])
+def keyed_rows(prefix, count=2003):
+    return pa.table({
+        "id": pa.array(range(count), type=pa.int64()),
+        "label": [None if i % 17 == 0 else f"row-{i}-é" for i in range(count)],
+        "__key": [f"{prefix}{i}" for i in range(count)],
+    })
+
+
+@pytest.fixture
+def app(uri):
+    """A plain Redis client: the application side of live and unmanaged tables."""
+    options = {"decode_responses": True}
+    if uri.startswith("rediss://") and os.environ.get("SSL_CERT_FILE"):
+        options["ssl_ca_certs"] = os.environ["SSL_CERT_FILE"]
+    with redis.Redis.from_url(uri, **options) as client:
+        yield client
+
+
+@pytest.fixture
+def live_data(uri):
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    name, prefix = "duckdb_live_" + suffix, f"duckdb:live:{suffix}:"
+    db_kwargs = {"uri": uri, "adbc.redis.live_tables": "true"}
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            batch = keyed_rows(prefix)
+            cur.adbc_statement.set_options(**{"adbc.redis.ingest.live_source": json.dumps({"prefix": prefix})})
+            cur.adbc_ingest(name, batch, mode="create", db_schema_name="redis_live")
+            try:
+                yield name, prefix, batch.drop_columns(["__key"])
+            finally:
+                cur.execute(f"DELETE FROM redis_live.{name}")
+                cur.execute(f"DROP TABLE redis_live.{name}")
+
+
+@pytest.fixture
+def unmanaged_data(uri, app):
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    name, prefix = "duckdb_unmanaged_" + suffix, f"duckdb:unmanaged:{suffix}:"
+    index = name  # application-owned Search index
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            batch = keyed_rows(prefix)
+            source = {"prefix": prefix, "index": index}
+            cur.adbc_statement.set_options(**{"adbc.redis.ingest.unmanaged_source": json.dumps(source)})
+            cur.adbc_ingest(name, batch, mode="create", db_schema_name="public")
+            try:
+                yield name, prefix, index, batch.drop_columns(["__key"])
+            finally:
+                cur.execute(f"DELETE FROM public.{name}")
+                cur.execute(f"DROP TABLE public.{name}")
+                app.execute_command("FT.DROPINDEX", index)
+                foreign_kwargs = {"uri": uri, "adbc.redis.foreign_indexes_mode": "unmanaged",
+                                  "adbc.redis.foreign_indexes": "true"}
+                with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
+                    with foreign.cursor() as foreign_cur:
+                        foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
+
+
+def scan(db, uri, sql, prefix="SELECT * FROM", suffix="", flex=False, options=""):
+    if flex:
+        options += ", flex := true"
+    return db.execute(f"{prefix} redis_adbc_scan(?, ?{options}) {suffix}", [uri, sql])
 
 
 def test_streamed_values_and_types(db, uri, data):
@@ -169,6 +236,55 @@ def test_flex_mode_reads_flex_tables(db, flex_uri, flex_data):
 def test_invalid_flex_option(db, value, error):
     with pytest.raises(duckdb.Error, match=error):
         db.execute(f"SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := {value})").fetchall()
+
+
+def test_live_tables_read_application_hashes(db, uri, app, live_data):
+    name, prefix, expected = live_data
+    query = f"SELECT * FROM redis_live.{name}"
+    live = ", live_tables := true"
+    actual = scan(db, uri, query + " ORDER BY id", options=live).to_arrow_table()
+    assert actual.to_pylist() == expected.to_pylist()
+    assert actual.schema == expected.schema
+    assert scan(db, uri, query, "SELECT count(*), sum(id) FROM", options=live).fetchall() == [(2003, 2003 * 2002 // 2)]
+    key_query = f"SELECT __key, label FROM redis_live.{name} WHERE id = 42"
+    assert scan(db, uri, key_query, options=live).fetchall() == [(f"{prefix}42", "row-42-é")]
+    # Scans read the application's HASHes, so a direct write shows in the next scan.
+    app.hset(f"{prefix}42", "label", "app-write")
+    assert scan(db, uri, query, "SELECT label FROM", "WHERE id=42", options=live).fetchall() == [("app-write",)]
+    with pytest.raises(duckdb.Error, match="pass live_tables := true to redis_adbc_scan"):
+        scan(db, uri, query).fetchall()
+
+
+def test_unmanaged_tables_and_foreign_indexes(db, uri, app, unmanaged_data):
+    name, prefix, index, expected = unmanaged_data
+    # A registered unmanaged table needs no scan option.
+    query = f"SELECT * FROM public.{name}"
+    actual = scan(db, uri, query + " ORDER BY id").to_arrow_table()
+    assert actual.to_pylist() == expected.to_pylist()
+    assert actual.schema == expected.schema
+    app.hset(f"{prefix}42", "label", "app-write")
+    assert scan(db, uri, query, "SELECT label FROM", "WHERE id=42").fetchall() == [("app-write",)]
+    # The same application index, discovered and registered in redis_foreign.
+    foreign = ", foreign_indexes := 'unmanaged'"
+    count = f"SELECT count(*) AS n FROM redis_foreign.{index}"
+    assert scan(db, uri, count, options=foreign).fetchall() == [(2003,)]
+    lookup = f"SELECT label FROM redis_foreign.{index} WHERE __key = '{prefix}42'"
+    assert scan(db, uri, lookup, options=foreign).fetchall() == [("app-write",)]
+    with pytest.raises(duckdb.Error, match="pass foreign_indexes := 'unmanaged' to redis_adbc_scan"):
+        scan(db, uri, count).fetchall()
+
+
+@pytest.mark.parametrize("option,error", [
+    ("live_tables := NULL", "live_tables must not be NULL"),
+    ("live_tables := 'maybe'", "Could not convert"),
+    ("foreign_indexes := NULL", "foreign_indexes must not be NULL"),
+    ("foreign_indexes := 'managed'", "foreign_indexes must be 'none' or 'unmanaged'"),
+    # The embedded driver receives live_tables and refuses it in Flex mode before dialing.
+    ("flex := true, live_tables := true", "Flex mode does not support live tables"),
+])
+def test_invalid_table_mode_options(db, option, error):
+    with pytest.raises(duckdb.Error, match=error):
+        db.execute(f"SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0', 'SELECT 1', {option})").fetchall()
 
 
 def test_external_access_disabled(db):

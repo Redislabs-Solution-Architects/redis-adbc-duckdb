@@ -24,8 +24,25 @@ using RedisColumnName = Identifier;
 using RedisColumnName = string;
 #endif
 
+// Driver modes a scan selects. Each is a database option, so schema discovery
+// and execution both set it. Managed tables, the default, need none.
+struct RedisOptions {
+  // adbc.redis.flex: the driver's experimental Redis Software Flex mode.
+  bool flex = false;
+  // adbc.redis.live_tables: registered application-owned HASHes in redis_live
+  // and named live schemas.
+  bool live_tables = false;
+  // adbc.redis.foreign_indexes with foreign_indexes_mode=unmanaged: application
+  // Search indexes in redis_foreign, registered without copying their HASHes.
+  bool unmanaged_foreign_indexes = false;
+};
+
 struct RedisError {
   AdbcError value = {};
+  RedisOptions options;
+  RedisError() = default;
+  explicit RedisError(const RedisOptions &options) : options(options) {
+  }
   ~RedisError() {
     if (value.release) {
       value.release(&value);
@@ -34,9 +51,14 @@ struct RedisError {
   void Check(AdbcStatusCode status) {
     if (status != ADBC_STATUS_OK) {
       string message = value.message ? value.message : "ADBC operation failed";
-      // The driver names its own option; DuckDB callers select it with flex.
+      // The driver names its own options and schemas; DuckDB callers select
+      // them with redis_adbc_scan's named parameters.
       if (message.find("adbc.redis.flex=true") != string::npos) {
         message += " (pass flex := true to redis_adbc_scan)";
+      } else if (!options.live_tables && message.find("table \"redis_live\".") != string::npos) {
+        message += " (pass live_tables := true to redis_adbc_scan)";
+      } else if (!options.unmanaged_foreign_indexes && message.find("table \"redis_foreign\".") != string::npos) {
+        message += " (pass foreign_indexes := 'unmanaged' to redis_adbc_scan)";
       }
       throw IOException("redis_adbc: %s", message);
     }
@@ -54,18 +76,24 @@ struct RedisSession {
   bool connection_created = false;
   bool statement_created = false;
 
-  void Open(const string &uri, const string &query, bool flex) {
-    RedisError error;
+  void Open(const string &uri, const string &query, const RedisOptions &options) {
+    RedisError error(options);
     error.Check(AdbcDriverRedisInit(ADBC_VERSION_1_1_0, &driver, &error.value));
     error.Check(driver.DatabaseNew(&database, &error.value));
     database_created = true;
     error.Check(driver.DatabaseSetOption(&database, "uri", uri.c_str(), &error.value));
     error.Check(driver.DatabaseSetOption(&database, "adbc.redis.stream_results", "true", &error.value));
-    if (flex) {
-      // The driver's experimental Redis Software Flex mode. Tables created in
-      // that mode need it on every open, so schema discovery and execution
-      // both set it.
+    if (options.flex) {
+      // Tables created in Flex mode need it on every open.
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.flex", "true", &error.value));
+    }
+    if (options.live_tables) {
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.live_tables", "true", &error.value));
+    }
+    if (options.unmanaged_foreign_indexes) {
+      // Select the mode before enabling discovery.
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes_mode", "unmanaged", &error.value));
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes", "true", &error.value));
     }
     error.Check(driver.DatabaseInit(&database, &error.value));
     error.Check(driver.ConnectionNew(&connection, &error.value));
@@ -99,7 +127,7 @@ struct RedisSession {
 struct RedisBindData : TableFunctionData {
   string uri;
   string query;
-  bool flex = false;
+  RedisOptions options;
   vector<LogicalType> types;
   vector<string> names;
 };
@@ -118,27 +146,53 @@ void CheckExternalAccess(ClientContext &context) {
   }
 }
 
+const Value *NamedParameter(TableFunctionBindInput &input, const char *name) {
+  auto entry = input.named_parameters.find(name);
+  if (entry == input.named_parameters.end()) {
+    return nullptr;
+  }
+  if (entry->second.IsNull()) {
+    throw InvalidInputException("redis_adbc_scan %s must not be NULL", name);
+  }
+  return &entry->second;
+}
+
+RedisOptions BindOptions(TableFunctionBindInput &input) {
+  RedisOptions options;
+  auto flex = NamedParameter(input, "flex");
+  options.flex = flex && BooleanValue::Get(*flex);
+  auto live_tables = NamedParameter(input, "live_tables");
+  options.live_tables = live_tables && BooleanValue::Get(*live_tables);
+  auto foreign_indexes = NamedParameter(input, "foreign_indexes");
+  auto mode = foreign_indexes ? StringValue::Get(*foreign_indexes) : string("none");
+  // The driver's default managed mode copies the HASHes of every new index a
+  // connection discovers; unmanaged mode registers metadata only, so a
+  // read-only scan offers only that.
+  if (mode == "unmanaged") {
+    options.unmanaged_foreign_indexes = true;
+  } else if (mode != "none") {
+    throw InvalidInputException("redis_adbc_scan foreign_indexes must be 'none' or 'unmanaged'");
+  }
+  return options;
+}
+
 unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInput &input,
                                   vector<LogicalType> &types, vector<RedisColumnName> &names) {
   CheckExternalAccess(context);
   if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
     throw InvalidInputException("redis_adbc_scan URI and query must not be NULL");
   }
-  auto flex = input.named_parameters.find("flex");
-  if (flex != input.named_parameters.end() && flex->second.IsNull()) {
-    throw InvalidInputException("redis_adbc_scan flex must not be NULL");
-  }
   auto result = make_uniq<RedisBindData>();
+  result->options = BindOptions(input);
   result->uri = input.inputs[0].GetValue<string>();
   result->query = input.inputs[1].GetValue<string>();
-  result->flex = flex != input.named_parameters.end() && BooleanValue::Get(flex->second);
   if (result->uri.compare(0, 8, "redis://") != 0 && result->uri.compare(0, 9, "rediss://") != 0) {
     throw InvalidInputException("redis_adbc_scan requires a redis:// or rediss:// URI");
   }
-  RedisError error;
+  RedisError error(result->options);
   error.Check(RedisDuckDBValidateReadQuery(result->query.c_str(), &error.value));
   RedisSession session;
-  session.Open(result->uri, result->query, result->flex);
+  session.Open(result->uri, result->query, result->options);
   ArrowSchemaWrapper schema;
   error.Check(session.driver.StatementExecuteSchema(&session.statement, &schema.arrow_schema, &error.value));
   ArrowTableSchema table;
@@ -157,8 +211,8 @@ unique_ptr<GlobalTableFunctionState> RedisInit(ClientContext &context, TableFunc
   CheckExternalAccess(context);
   auto &bind = input.bind_data->Cast<RedisBindData>();
   auto result = make_uniq<RedisScanState>();
-  result->session.Open(bind.uri, bind.query, bind.flex);
-  RedisError error;
+  result->session.Open(bind.uri, bind.query, bind.options);
+  RedisError error(bind.options);
   int64_t affected = -1;
   error.Check(result->session.driver.StatementExecuteQuery(&result->session.statement,
               &result->stream.arrow_array_stream, &affected, &error.value));
@@ -221,8 +275,12 @@ void LoadRedis(ExtensionLoader &loader) {
                      RedisScan, RedisBind, RedisInit, RedisInitLocal);
 #ifdef REDIS_ADBC_DUCKDB_V2
   scan.GetSignature().AddKeywordOnly("flex", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  scan.GetSignature().AddKeywordOnly("live_tables", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  scan.GetSignature().AddKeywordOnly("foreign_indexes", LogicalType::VARCHAR, Value("none"));
 #else
   scan.named_parameters["flex"] = LogicalType::BOOLEAN;
+  scan.named_parameters["live_tables"] = LogicalType::BOOLEAN;
+  scan.named_parameters["foreign_indexes"] = LogicalType::VARCHAR;
 #endif
   scan.projection_pushdown = false;
   scan.filter_pushdown = false;
