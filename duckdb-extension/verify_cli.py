@@ -65,7 +65,8 @@ def cli_runner():
             capture_output=True, text=True, timeout=60,
         )
         if error:
-            assert result.returncode and error in result.stderr, (result.stdout, result.stderr)
+            errors = [error] if isinstance(error, str) else error
+            assert result.returncode and all(e in result.stderr for e in errors), (result.stdout, result.stderr)
             return
         assert result.returncode == 0, (result.stdout, result.stderr)
         return list(csv.reader(io.StringIO(result.stdout)))
@@ -110,6 +111,50 @@ def main():
                 assert run(f"PREPARE q AS SELECT * FROM redis_adbc_scan({literal(uri)},'SELECT 42 AS n'); EXECUTE q; EXECUTE q") == [["42"], ["42"]]
                 assert run(f"SELECT count(*) FROM {source}") == [[str(ROWS)]]
                 print(f"13 CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+            finally:
+                cur.execute(f"DROP TABLE public.{name}")
+
+
+def decimal_results():
+    """Remote NUMERIC results wider than DuckDB's 38-digit DECIMAL.
+
+    As in PostgreSQL, the driver returns sum(bigint) as NUMERIC(76,0) and
+    avg(bigint) as NUMERIC(76,16), in Arrow decimal256. The scan rejects them
+    with an error that names the column and a cast, and the casts it suggests
+    stay exact past the BIGINT range.
+    """
+    uri = os.environ["REDIS_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    name = "duckdb_decimal_" + uuid.uuid4().hex
+    run = cli_runner()
+    big = 2 ** 62
+
+    def scan(query):
+        return f"redis_adbc_scan({literal(uri)}, {literal(query)})"
+
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.adbc_ingest(name, pa.table({"v": pa.array([big] * 3, type=pa.int64())}), mode="create")
+            try:
+                run(f"SELECT * FROM {scan(f'SELECT sum(v) AS s FROM public.{name}')}",
+                    error='redis_adbc_scan column "s" is NUMERIC(76,0), which the driver returns as Arrow decimal256 '
+                          'and DuckDB cannot read: DuckDB decimals have at most 38 digits. Cast it in the Redis '
+                          'query, for example CAST(... AS NUMERIC(38,0))')
+                run(f"DESCRIBE SELECT * FROM {scan(f'SELECT avg(v) AS a FROM public.{name}')}",
+                    error=['column "a" is NUMERIC(76,16)', "CAST(... AS NUMERIC(38,16))"])
+                # DuckDB decimals have at most 38 digits after the point, too.
+                run(f"SELECT * FROM {scan('SELECT CAST(1.5 AS NUMERIC(76,40)) AS x')}",
+                    error=['column "x" is NUMERIC(76,40)', "CAST(... AS DOUBLE PRECISION)"])
+                run(f"SELECT * FROM {scan('SELECT 1 AS n, ARRAY[CAST(1 AS NUMERIC(76,0))] AS x')}",
+                    error=['column "x" contains NUMERIC(76,0)', "CAST(... AS NUMERIC(38,0))"])
+                # The suggested casts: exact where BIGINT would overflow.
+                exact = scan(f"SELECT CAST(sum(v) AS NUMERIC(38,0)) AS s, CAST(avg(v) AS NUMERIC(38,16)) AS a FROM public.{name}")
+                assert [row[:2] for row in run(f"DESCRIBE SELECT * FROM {exact}")] == [["s", "DECIMAL(38,0)"], ["a", "DECIMAL(38,16)"]]
+                assert run(f"SELECT * FROM {exact}") == [[str(3 * big), f"{big}.0000000000000000"]]
+                assert run(f"SELECT * FROM {scan('SELECT CAST(CAST(1.5 AS NUMERIC(76,40)) AS DOUBLE PRECISION) AS x')}") == [["1.5"]]
+                # Narrower NUMERIC results need no cast.
+                assert run(f"SELECT * FROM {scan('SELECT CAST(1 AS NUMERIC(20,2)) AS x')}") == [["1.00"]]
+                print("8 decimal-result CLI scenarios passed")
             finally:
                 cur.execute(f"DROP TABLE public.{name}")
 
@@ -314,6 +359,7 @@ if __name__ == "__main__":
         raise SystemExit("set REDIS_URI, REDIS_FLEX_URI or both")
     if os.environ.get("REDIS_URI"):
         main()
+        decimal_results()
         live_tables()
         unmanaged_tables()
     if os.environ.get("REDIS_FLEX_URI"):

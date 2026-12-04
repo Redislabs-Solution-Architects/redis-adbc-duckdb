@@ -95,6 +95,13 @@ required symbols as configured by its extension build tools.
 - Arrow batches are streamed, including NULLs and supported decimal/date types.
   Each scan has one consumer thread and owns its connection. LIMIT/close and
   errors release the Arrow stream, statement, connection, and database.
+- DuckDB decimals have at most 38 digits. As in PostgreSQL, the driver returns
+  `sum()` and `avg()` over BIGINT as `NUMERIC(76,0)` and `NUMERIC(76,16)`, in
+  Arrow decimal256, and other `NUMERIC` results wider than 38 digits the same
+  way. The scan rejects these with an error that names the column and a cast.
+  Cast in the Redis query: `CAST(sum(x) AS NUMERIC(38,0))` and
+  `CAST(avg(x) AS NUMERIC(38,16))` are exact for BIGINT, including past its
+  range. Alternatively, compute the aggregate in DuckDB.
 - SQL inside the function runs in the Redis driver and may use Search pushdown.
   DuckDB applies surrounding filters, projections, joins and aggregates locally.
   Put predicates in the remote SQL when remote execution matters.
@@ -249,9 +256,11 @@ container turns healthy, before the management API is ready. It then fails with
 from the container's current state.
 
 The CLI harness checks 13 managed-table scenarios against the matching 2.0
-engine, then 7 live-table and 6 unmanaged-table scenarios, the latter including
-an unmanaged foreign index. Each set checks physical column types and every
-value in 10,003 rows. The live and unmanaged checks write application HASHes
+engine. Next come 8 decimal-result scenarios: NUMERIC results wider than 38
+digits and the casts that read them. Then it checks 7 live-table and 6
+unmanaged-table scenarios, the latter including an unmanaged foreign index. The
+managed, live and unmanaged sets check physical column types and every value in
+10,003 rows. The live and unmanaged checks write application HASHes
 with redis-py, which trusts `SSL_CERT_FILE` (set by `software-setup.sh`), and
 afterwards remove their HASHes, indexes and registrations. CI runs it on Linux
 amd64/arm64 and builds/tests the extension offline on macOS arm64. After the

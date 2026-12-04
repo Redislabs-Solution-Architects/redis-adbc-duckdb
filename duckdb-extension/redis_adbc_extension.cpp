@@ -5,10 +5,13 @@
 #include "redis_adbc_extension.hpp"
 #include "adbc.h"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
+
+#include <algorithm>
 
 extern "C" {
 AdbcStatusCode AdbcDriverRedisInit(int version, void *driver, AdbcError *error);
@@ -176,6 +179,57 @@ RedisOptions BindOptions(TableFunctionBindInput &input) {
   return options;
 }
 
+// Reads an Arrow decimal format, "d:precision,scale[,bitwidth]". Anything else
+// returns false and is left to DuckDB's own import to report.
+bool ParseArrowDecimal(const string &format, uint64_t &width, uint64_t &scale, uint64_t &bitwidth) {
+  if (format.compare(0, 2, "d:") != 0) {
+    return false;
+  }
+  auto parameters = StringUtil::Split(format.substr(2), ",");
+  if (parameters.size() != 2 && parameters.size() != 3) {
+    return false;
+  }
+  for (auto &parameter : parameters) {
+    if (parameter.empty() || parameter.size() > 9 ||
+        !std::all_of(parameter.begin(), parameter.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+      return false;
+    }
+  }
+  width = std::stoull(parameters[0]);
+  scale = std::stoull(parameters[1]);
+  bitwidth = parameters.size() == 3 ? std::stoull(parameters[2]) : 128;
+  return true;
+}
+
+// DuckDB's DECIMAL holds at most 38 digits in 128 bits, and its Arrow import
+// rejects wider decimals without naming the column. The driver returns them
+// for PostgreSQL NUMERIC results such as sum(bigint) and avg(bigint).
+void CheckDecimals(const string &column, const ArrowSchema &field, bool nested) {
+  uint64_t width = 0, scale = 0, bitwidth = 0;
+  if (field.format && ParseArrowDecimal(field.format, width, scale, bitwidth) && (width > 38 || bitwidth > 128)) {
+    auto cast = scale <= 38 ? "NUMERIC(" + to_string(MinValue<uint64_t>(width, 38)) + "," + to_string(scale) + ")"
+                            : string("DOUBLE PRECISION");
+    throw NotImplementedException("redis_adbc_scan column \"%s\" %s NUMERIC(%s,%s), which the driver returns as Arrow "
+                                  "decimal%s and DuckDB cannot read: DuckDB decimals have at most 38 digits. Cast it "
+                                  "in the Redis query, for example CAST(... AS %s)",
+                                  column, nested ? "contains" : "is", to_string(width), to_string(scale),
+                                  to_string(bitwidth), cast);
+  }
+  for (int64_t i = 0; i < field.n_children; i++) {
+    CheckDecimals(column, *field.children[i], true);
+  }
+  if (field.dictionary) {
+    CheckDecimals(column, *field.dictionary, true);
+  }
+}
+
+void CheckDecimals(const ArrowSchema &schema) {
+  for (int64_t i = 0; i < schema.n_children; i++) {
+    auto &field = *schema.children[i];
+    CheckDecimals(field.name ? field.name : "column" + to_string(i), field, false);
+  }
+}
+
 unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInput &input,
                                   vector<LogicalType> &types, vector<RedisColumnName> &names) {
   CheckExternalAccess(context);
@@ -195,6 +249,7 @@ unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInpu
   session.Open(result->uri, result->query, result->options);
   ArrowSchemaWrapper schema;
   error.Check(session.driver.StatementExecuteSchema(&session.statement, &schema.arrow_schema, &error.value));
+  CheckDecimals(schema.arrow_schema);
   ArrowTableSchema table;
   ArrowTableFunction::PopulateArrowTableSchema(context, table, schema.arrow_schema);
   for (int64_t i = 0; i < schema.arrow_schema.n_children; i++) {
@@ -217,6 +272,7 @@ unique_ptr<GlobalTableFunctionState> RedisInit(ClientContext &context, TableFunc
   error.Check(result->session.driver.StatementExecuteQuery(&result->session.statement,
               &result->stream.arrow_array_stream, &affected, &error.value));
   result->stream.GetSchema(result->schema);
+  CheckDecimals(result->schema.arrow_schema);
   ArrowTableFunction::PopulateArrowTableSchema(context, result->table, result->schema.arrow_schema);
   if (result->schema.arrow_schema.n_children != int64_t(bind.types.size())) {
     throw IOException("redis_adbc result schema changed after binding");
