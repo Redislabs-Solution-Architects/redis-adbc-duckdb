@@ -82,8 +82,9 @@ required symbols as configured by its extension build tools.
 
 - Requires Redis Search, including for constant queries. Redis Cloud, Redis
   Software and Redis 8.x with Search are supported by the driver; Valkey and
-  Redis 7.2 derivatives are unsupported. Redis Flex is unsupported by default;
-  Redis Software Flex has an experimental opt-in (see [Redis Flex](#redis-flex-experimental)).
+  Redis 7.2 derivatives are unsupported. Redis Software Flex is read in the
+  driver's Flex mode, which `flex := true` selects and drivers after v0.0.32
+  also detect when connecting (see [Redis Flex](#redis-flex)).
 - The query must be exactly one SELECT. SELECT CTEs and set operations work;
   DDL, DML, transaction commands, and scripts are rejected before connecting.
   The Redis driver's parser and supported SQL determine accepted syntax.
@@ -104,10 +105,10 @@ required symbols as configured by its extension build tools.
   can appear in DuckDB query history/profiling. Use client parameters and Redis
   ACLs appropriate to the data. `enable_external_access=false` rejects scans.
 
-## Redis Flex (experimental)
+## Redis Flex
 
-`flex := true` selects the embedded driver's experimental Redis Software Flex
-mode (`adbc.redis.flex=true`) for both schema discovery and execution:
+`flex := true` selects the embedded driver's Redis Software Flex mode
+(`adbc.redis.flex=true`) for both schema discovery and execution:
 
 ```sql
 SELECT * FROM redis_adbc_scan(
@@ -117,25 +118,40 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
-- The default is unchanged. Tables created in the driver's Flex mode need
-  `flex := true` on every scan; without it the scan fails and names the option.
-- The mode is the driver's experimental stopgap, validated on Redis Software
-  Flex only; Redis Cloud Flex is unvalidated. It requires RESP3, plain NUMERIC
-  and TAG Search support, and `noeviction`.
-- Each connection creates and deletes a uniquely named probe index and a
-  temporary HASH before reading, so the ACL user needs those permissions as
-  well as read access.
+Whether a scan also needs it depends on the embedded driver, which each
+release's notes name:
+
+- **v0.0.32 and earlier:** Flex mode is the driver's experimental stopgap, and
+  the default is RAM mode. Tables created in Flex mode need `flex := true` on
+  every scan; without it the scan fails and names the option. See the driver's
+  [Flex stopgap](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/redis-flex-stopgap.md).
+- **Later drivers** (driver `main` since 2026-12-03): each connection detects
+  Search on Flex and uses Flex mode there, so a scan without `flex := true`
+  reads Flex tables too. Detection creates and drops an empty
+  `adbc:flex-probe:<uuid>` index on every connection, RAM databases included.
+  A user who may not run `FT.CREATE` and `FT.DROPINDEX` there, such as a
+  read-only user, gets RAM mode and needs `flex := true` on Flex.
+  `flex := true` skips detection. See the driver's
+  [Redis Flex](https://github.com/redis/redis-adbc-driver/blob/main/docs/redis-flex.md) guide.
+
+In both cases:
+
+- Flex mode is validated on Redis Software Flex only; Redis Cloud Flex is
+  unvalidated. It requires RESP3, plain NUMERIC and TAG Search support, and
+  `noeviction`.
+- A Flex-mode connection creates and deletes a uniquely named probe index and a
+  temporary HASH before reading. With v0.0.32 the ACL user needs those
+  permissions as well as read access; later drivers skip the probe for a user
+  who may not run it.
 - Filtering, sorting and aggregation that Search on Flex can't serve run in the
   driver, so broad reads cost more than on a RAM database; no performance
   parity is claimed.
 
-See the driver's [Flex stopgap](https://github.com/redis/redis-adbc-driver/blob/main/docs/redis-flex-stopgap.md)
-for its scope, server requirements and validation.
-
 ## Tests
 
 Use disposable Redis Software with active, verified 4x QPF; tests create and drop unique tables.
-The test fixture uses a separately built ADBC library only to seed test data.
+The test fixture uses a separately built ADBC library only to seed test data and,
+for Flex, to ask which mode the driver uses without the option.
 The extension reads through its embedded driver.
 
 ```sh
@@ -153,7 +169,10 @@ SQLLogicTests are in `test/sql/redis_adbc.test` and run through `make test`.
 The Flex checks run when `REDIS_FLEX_URI` names a disposable Redis Software
 Flex database with active, verified 4x QPF, such as the one
 `driver/go/flex-setup.sh` creates. They seed a table in the driver's Flex mode
-and read it with `flex := true`. Set `REDIS_URI` as well to run both sets:
+and read it with `flex := true`. They then scan it without the option and
+expect what the driver under test does: an error naming `flex := true` from
+v0.0.32 and earlier, and the same rows from drivers that detect Flex. Set
+`REDIS_URI` as well to run both sets:
 
 ```sh
 make -C driver/go build
