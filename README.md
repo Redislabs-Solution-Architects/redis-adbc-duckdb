@@ -181,6 +181,14 @@ SELECT * FROM redis_adbc_scan(
   while any managed copy existed,
   [redis/redis-adbc-driver#811](https://github.com/redis/redis-adbc-driver/issues/811).)
   See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.33/docs/unmanaged-tables.md).
+- A foreign table's columns are set when it is registered: the index's
+  attributes plus the fields found in a sample of up to 128 of its HASHes. They
+  don't follow later changes until the registration is refreshed through the
+  driver (`adbc.redis.foreign_indexes_refresh=true`), which a scan cannot
+  request. A field the application starts writing afterwards doesn't appear as a
+  column, and a changed index definition makes scans of the table fail. A value
+  outside the sample that doesn't fit its column's inferred type can also fail a
+  query. New values in existing fields need no refresh.
 - In Flex mode, `foreign_indexes := 'unmanaged'` reads an application's HASH
   Search index. The embedded driver can also create unmanaged tables in Flex
   mode (v0.0.32 could not); the Flex checks here cover the application index.
