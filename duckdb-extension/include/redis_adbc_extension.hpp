@@ -9,6 +9,6 @@ class RedisAdbcExtension : public Extension {
 public:
   void Load(ExtensionLoader &loader) override;
   std::string Name() override { return "redis_adbc"; }
-  std::string Version() const override { return "v0.0.32"; }
+  std::string Version() const override { return "v0.0.34"; }
 };
 } // namespace duckdb

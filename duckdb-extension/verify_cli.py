@@ -122,8 +122,8 @@ def decimal_results():
     column and a cast, and the casts it suggests stay exact past the BIGINT
     range. Whether sum(bigint) and avg(bigint) are that wide depends on the
     driver under test: v0.0.32 declares them as NUMERIC(76,0) and
-    NUMERIC(76,16), in Arrow decimal256, and v0.0.33 as NUMERIC(38,0) and
-    NUMERIC(35,16) (redis/redis-adbc-driver#823). So the checks ask the
+    NUMERIC(76,16), in Arrow decimal256, and v0.0.33 and later as
+    NUMERIC(38,0) and NUMERIC(35,16) (redis/redis-adbc-driver#823). So the checks ask the
     fixture library, which CI builds from the same driver as the extension.
     An unconstrained NUMERIC takes its type from its values, so the driver
     can't describe it before executing (redis/redis-adbc-driver#824), and the

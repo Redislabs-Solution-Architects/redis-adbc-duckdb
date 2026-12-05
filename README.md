@@ -10,8 +10,8 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
-Extension versions match the embedded driver release: `v0.0.33` embeds Redis
-ADBC driver `v0.0.33`. There are three ways to install it:
+Extension versions match the embedded driver release: `v0.0.34` embeds Redis
+ADBC driver `v0.0.34`. There are three ways to install it:
 
 - **Community registry.** `INSTALL redis_adbc FROM community; LOAD redis_adbc;`
   installs the registry's DuckDB 2.0.1 build of the commit its entry names, where
@@ -88,7 +88,7 @@ required symbols as configured by its extension build tools.
 - Each driver release can change the driver's Redis Function library. An ACL
   user without `+function|load` needs a trusted setup user to run the driver's
   `doctor` with the embedded driver's version before scanning; see the driver's
-  [setup](https://github.com/redis/redis-adbc-driver/blob/v0.0.33/docs/setup.md).
+  [setup](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/setup.md).
 - The query must be exactly one SELECT. SELECT CTEs and set operations work;
   DDL, DML, transaction commands, and scripts are rejected before connecting.
   The Redis driver's parser and supported SQL determine accepted syntax.
@@ -129,7 +129,7 @@ required symbols as configured by its extension build tools.
 
 ## Table modes
 
-The embedded driver has [three table modes](https://github.com/redis/redis-adbc-driver/tree/v0.0.33#how-tables-and-snapshots-work),
+The embedded driver has [three table modes](https://github.com/redis/redis-adbc-driver/tree/v0.0.34#how-tables-and-snapshots-work),
 which differ in who owns the HASHes and the Search index. Managed tables, and
 unmanaged tables registered through adoption or Arrow creation, need no option.
 Live HASH tables and unmanaged foreign indexes each have a keyword-only option:
@@ -164,7 +164,7 @@ SELECT * FROM redis_adbc_scan(
   from `SELECT *`.
 - `live_tables := true` sets the driver's `adbc.redis.live_tables`. Register
   collections with the driver's `redis-adbc live register`, live SQL DDL or live
-  Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.33/docs/live-hash-tables.md).
+  Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/live-hash-tables.md).
   The driver does not support live tables in Flex mode. It rejects
   `flex := true, live_tables := true`, and also `live_tables := true` alone on
   a Flex database that it detects when connecting.
@@ -176,11 +176,11 @@ SELECT * FROM redis_adbc_scan(
   indexes that have been read. Registration writes driver metadata only; source
   HASHes and indexes are not changed. An index registered as a managed foreign
   copy fails the scans that name it until that registration is dropped, because
-  the driver does not switch modes; other scans are unaffected. (v0.0.32
-  registered every new index on each connection and failed every such scan
-  while any managed copy existed,
+  the driver does not switch modes; other scans are unaffected. (Released
+  extensions up to v0.0.34 register every new index on each connection, and
+  v0.0.32 also failed every such scan while any managed copy existed,
   [redis/redis-adbc-driver#811](https://github.com/redis/redis-adbc-driver/issues/811).)
-  See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.33/docs/unmanaged-tables.md).
+  See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/unmanaged-tables.md).
 - A foreign table's columns are set when it is registered: the index's
   attributes plus the fields found in a sample of up to 128 of its HASHes. They
   don't follow later changes until the registration is refreshed through the
@@ -221,7 +221,7 @@ databases included. A user who may not run `FT.CREATE` and `FT.DROPINDEX` on
 ACL denial and needs `flex := true` on Flex. Detection recognizes Search's disk
 indexes (`search_on_bigstore`), not Flex storage itself, so a Flex database
 whose Search keeps RAM indexes gets default mode. See the driver's
-[Redis Flex](https://github.com/redis/redis-adbc-driver/blob/v0.0.33/docs/redis-flex.md#selecting-the-mode)
+[Redis Flex](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/redis-flex.md#selecting-the-mode)
 guide. Extensions up to `v0.0.32` embed the driver's experimental Flex stopgap,
 which has no detection: tables created in Flex mode need `flex := true` on every
 scan.
@@ -326,7 +326,7 @@ was extracted from `redis/redis-adbc-driver` at
 Initialize driver without recursively checking out its historical submodules.
 
 Each driver release gets a matching extension release with the same version:
-extension `v0.0.33` embeds driver `v0.0.33`. The daily `Driver release`
+extension `v0.0.34` embeds driver `v0.0.34`. The daily `Driver release`
 workflow takes the latest `adbc-driver-redis` version on PyPI, which is
 published only after the driver's own release gates pass. It builds and tests
 the extension with that driver tag on Linux amd64/arm64 and macOS arm64. Only if
