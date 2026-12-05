@@ -10,8 +10,8 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
-Extension versions match the embedded driver release: `v0.0.32` embeds Redis
-ADBC driver `v0.0.32`. There are three ways to install it:
+Extension versions match the embedded driver release: `v0.0.34` embeds Redis
+ADBC driver `v0.0.34`. There are three ways to install it:
 
 - **Community registry.** `INSTALL redis_adbc FROM community; LOAD redis_adbc;`
   installs the registry's DuckDB 2.0.1 build of the commit its entry names, where
@@ -83,8 +83,12 @@ required symbols as configured by its extension build tools.
 - Requires Redis Search, including for constant queries. Redis Cloud, Redis
   Software and Redis 8.x with Search are supported by the driver; Valkey and
   Redis 7.2 derivatives are unsupported. Redis Software Flex is read in the
-  driver's Flex mode, which `flex := true` selects and drivers after v0.0.32
-  also detect when connecting (see [Redis Flex](#redis-flex)).
+  driver's Flex mode, which `flex := true` selects and the embedded driver also
+  detects when connecting (see [Redis Flex](#redis-flex)).
+- Each driver release can change the driver's Redis Function library. An ACL
+  user without `+function|load` needs a trusted setup user to run the driver's
+  `doctor` with the embedded driver's version before scanning; see the driver's
+  [setup](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/setup.md).
 - The query must be exactly one SELECT. SELECT CTEs and set operations work;
   DDL, DML, transaction commands, and scripts are rejected before connecting.
   The Redis driver's parser and supported SQL determine accepted syntax.
@@ -96,14 +100,37 @@ required symbols as configured by its extension build tools.
   Each scan has one consumer thread and owns its connection. LIMIT/close and
   errors release the Arrow stream, statement, connection, and database.
 - DuckDB decimals have at most 38 digits. As in PostgreSQL, the driver returns
-  `sum()` and `avg()` over BIGINT as `NUMERIC`. v0.0.32 declares them as
-  `NUMERIC(76,0)` and `NUMERIC(76,16)`, in Arrow decimal256, although they never
-  need more than 38 digits
-  ([redis/redis-adbc-driver#823](https://github.com/redis/redis-adbc-driver/issues/823)).
-  Other `NUMERIC` results wider than 38 digits also arrive as decimal256. The scan rejects these with an error that names the column and a cast.
-  Cast in the Redis query: `CAST(sum(x) AS NUMERIC(38,0))` and
-  `CAST(avg(x) AS NUMERIC(38,16))` are exact for BIGINT, including past its
-  range. Alternatively, compute the aggregate in DuckDB.
+  `sum()` and `avg()` over BIGINT as `NUMERIC`: `NUMERIC(38,0)` and
+  `NUMERIC(35,16)`, which DuckDB reads exactly. (v0.0.32 declared them as
+  `NUMERIC(76,0)` and `NUMERIC(76,16)`,
+  [redis/redis-adbc-driver#823](https://github.com/redis/redis-adbc-driver/issues/823).)
+  `NUMERIC` results wider than 38 digits arrive as Arrow decimal256, for
+  example `sum()` over `NUMERIC(p,s)` with p of 20 or more, and the scan
+  rejects them with an error that names the column and a cast. Cast in the
+  Redis query, for example `CAST(sum(x) AS NUMERIC(38,2))`, or compute the
+  aggregate in DuckDB.
+- An unconstrained `NUMERIC` result, such as `CAST(x AS NUMERIC) / 3`, takes
+  its precision and scale from its values, so the driver can't describe it
+  before executing
+  ([redis/redis-adbc-driver#824](https://github.com/redis/redis-adbc-driver/issues/824)).
+  The scan reads such result columns as `NUMERIC(38,16)` by setting the
+  driver's `adbc.redis.unconstrained_numeric`
+  ([redis/redis-adbc-driver#857](https://github.com/redis/redis-adbc-driver/issues/857)),
+  which converts each one as a cast to that type would, so the results can
+  stream. Values round to 16 decimal places, half away from zero, and keep only
+  the digits the expression computes: `max(CAST(v AS NUMERIC) / 3)` over a
+  BIGINT holding 2^62 reads as `1537228672809129301.3333333330000000`. A value
+  with more than 22 integer digits fails with `numeric field overflow`. Only
+  the returned columns are converted; `WHERE`, subqueries and the expressions
+  inside the query see exact values. Pass
+  `unconstrained_numeric := 'NUMERIC(p,s)'` for another type, with a precision
+  from 1 to 38, or `unconstrained_numeric := ''` to keep the driver's refusal,
+  which fails the scan at schema discovery with an error that names the column;
+  then cast it in the Redis query, for example `CAST(x / 3 AS NUMERIC(38,9))`.
+  Released extensions up to v0.0.34 don't set the option and always fail these
+  scans. Declared `NUMERIC(p,s)` columns and explicit casts are unchanged, and
+  so are such values inside `ARRAY` or `ROW` results: they are
+  `NUMERIC(76,16)`, which the scan rejects with the decimal error.
 - SQL inside the function runs in the Redis driver and may use Search pushdown.
   DuckDB applies surrounding filters, projections, joins and aggregates locally.
   Put predicates in the remote SQL when remote execution matters.
@@ -116,7 +143,7 @@ required symbols as configured by its extension build tools.
 
 ## Table modes
 
-The embedded driver has [three table modes](https://github.com/redis/redis-adbc-driver/tree/v0.0.32#how-tables-and-snapshots-work),
+The embedded driver has [three table modes](https://github.com/redis/redis-adbc-driver/tree/v0.0.34#how-tables-and-snapshots-work),
 which differ in who owns the HASHes and the Search index. Managed tables, and
 unmanaged tables registered through adoption or Arrow creation, need no option.
 Live HASH tables and unmanaged foreign indexes each have a keyword-only option:
@@ -151,22 +178,34 @@ SELECT * FROM redis_adbc_scan(
   from `SELECT *`.
 - `live_tables := true` sets the driver's `adbc.redis.live_tables`. Register
   collections with the driver's `redis-adbc live register`, live SQL DDL or live
-  Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/live-hash-tables.md).
-  The driver does not support live tables in Flex mode. v0.0.32 rejects
-  `flex := true, live_tables := true`; drivers after v0.0.32 also reject
-  `live_tables := true` alone on a Flex database, because they detect Flex
-  when connecting.
-- `foreign_indexes := 'unmanaged'` sets `adbc.redis.foreign_indexes_mode=unmanaged`
-  and `adbc.redis.foreign_indexes=true`. Each connection then discovers the
-  application's HASH Search indexes and registers new ones in `redis_foreign`.
-  Registration writes driver metadata only; source HASHes and indexes are not
-  changed. If any discovered index already has a managed foreign copy, scans
-  fail until that registration is dropped, because the driver does not switch
-  modes. See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/unmanaged-tables.md).
-- In Flex mode, `flex := true, foreign_indexes := 'unmanaged'` reads an
-  application's HASH Search index. v0.0.32 cannot create unmanaged tables in
-  Flex mode, because Flex rejects the `TAG NOINDEX` field of the row-discovery
-  index it creates; drivers after v0.0.32 can.
+  Arrow creation; see [live HASH tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/live-hash-tables.md).
+  The driver does not support live tables in Flex mode. It rejects
+  `flex := true, live_tables := true`, and also `live_tables := true` alone on
+  a Flex database that it detects when connecting.
+- `foreign_indexes := 'unmanaged'` sets `adbc.redis.foreign_indexes_mode=unmanaged`,
+  `adbc.redis.foreign_indexes_discovery=reference` and
+  `adbc.redis.foreign_indexes=true`. A scan then registers only the
+  `redis_foreign` tables its query names, the first time one is read; other
+  application indexes stay unregistered, so `information_schema` lists only
+  indexes that have been read. Registration writes driver metadata only; source
+  HASHes and indexes are not changed. An index registered as a managed foreign
+  copy fails the scans that name it until that registration is dropped, because
+  the driver does not switch modes; other scans are unaffected. (Released
+  extensions up to v0.0.34 register every new index on each connection, and
+  v0.0.32 also failed every such scan while any managed copy existed,
+  [redis/redis-adbc-driver#811](https://github.com/redis/redis-adbc-driver/issues/811).)
+  See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/unmanaged-tables.md).
+- A foreign table's columns are set when it is registered: the index's
+  attributes plus the fields found in a sample of up to 128 of its HASHes. They
+  don't follow later changes until the registration is refreshed through the
+  driver (`adbc.redis.foreign_indexes_refresh=true`), which a scan cannot
+  request. A field the application starts writing afterwards doesn't appear as a
+  column, and a changed index definition makes scans of the table fail. A value
+  outside the sample that doesn't fit its column's inferred type can also fail a
+  query. New values in existing fields need no refresh.
+- In Flex mode, `foreign_indexes := 'unmanaged'` reads an application's HASH
+  Search index. The embedded driver can also create unmanaged tables in Flex
+  mode (v0.0.32 could not); the Flex checks here cover the application index.
 - `'none'`, the default, leaves discovery off. The driver's managed
   foreign-index mode is not offered: it copies the HASHes of every newly
   discovered index when a connection opens, and the copies need refreshes
@@ -175,7 +214,7 @@ SELECT * FROM redis_adbc_scan(
 ## Redis Flex
 
 `flex := true` selects the embedded driver's Redis Software Flex mode
-(`adbc.redis.flex=true`) for both schema discovery and execution:
+(`adbc.redis.flex=true`) for both schema discovery and execution, without detection:
 
 ```sql
 SELECT * FROM redis_adbc_scan(
@@ -185,31 +224,29 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
-Whether a scan also needs it depends on the embedded driver, which each
-release's notes name:
+Without it, the embedded driver detects the mode (its default,
+`adbc.redis.flex=auto`), so a scan reads Flex tables too. Detection tries to
+create an empty `adbc:flex-probe:<uuid>` index with a SORTABLE field: Search on
+Flex refuses it, so the connection uses Flex mode, and RAM Search accepts it, so
+the driver drops it and uses default mode. Each scan opens two database handles,
+one for schema discovery and one for execution, and each detects once, RAM
+databases included. A user who may not run `FT.CREATE` and `FT.DROPINDEX` on
+`adbc:flex-probe:*` keys, such as a read-only user, gets default mode without an
+ACL denial and needs `flex := true` on Flex. Detection recognizes Search's disk
+indexes (`search_on_bigstore`), not Flex storage itself, so a Flex database
+whose Search keeps RAM indexes gets default mode. See the driver's
+[Redis Flex](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/redis-flex.md#selecting-the-mode)
+guide. Extensions up to `v0.0.32` embed the driver's experimental Flex stopgap,
+which has no detection: tables created in Flex mode need `flex := true` on every
+scan.
 
-- **v0.0.32 and earlier:** Flex mode is the driver's experimental stopgap, and
-  the default is RAM mode. Tables created in Flex mode need `flex := true` on
-  every scan; without it the scan fails and names the option. See the driver's
-  [Flex stopgap](https://github.com/redis/redis-adbc-driver/blob/v0.0.32/docs/redis-flex-stopgap.md).
-- **Later drivers** (driver `main` since 2026-12-03): each connection detects
-  Search on Flex and uses Flex mode there, so a scan without `flex := true`
-  reads Flex tables too. Detection creates and drops an empty
-  `adbc:flex-probe:<uuid>` index on every connection, RAM databases included.
-  A user who may not run `FT.CREATE` and `FT.DROPINDEX` there, such as a
-  read-only user, gets RAM mode and needs `flex := true` on Flex.
-  `flex := true` skips detection. See the driver's
-  [Redis Flex](https://github.com/redis/redis-adbc-driver/blob/main/docs/redis-flex.md) guide.
-
-In both cases:
-
-- Flex mode is validated on Redis Software Flex only; Redis Cloud Flex is
-  unvalidated. It requires RESP3, plain NUMERIC and TAG Search support, and
-  `noeviction`.
-- A Flex-mode connection creates and deletes a uniquely named probe index and a
-  temporary HASH before reading. With v0.0.32 the ACL user needs those
-  permissions as well as read access; later drivers skip the probe for a user
-  who may not run it.
+- Flex mode supports Redis Flex v2 with Search on disk. It is validated on Redis
+  Software Flex; Redis Cloud Flex is unvalidated. It requires RESP3, plain
+  NUMERIC and TAG Search support, and `noeviction`.
+- A Flex-mode connection first runs a capability probe: it creates a plain
+  index and writes, searches, reads and deletes one HASH under
+  `adbc:flex-probe:*`. A user who may not run the probe, such as a read-only
+  user, skips it and still reads Flex tables.
 - Filtering, sorting and aggregation that Search on Flex can't serve run in the
   driver, so broad reads cost more than on a RAM database; no performance
   parity is claimed.
@@ -258,11 +295,17 @@ container turns healthy, before the management API is ready. It then fails with
 from the container's current state.
 
 The CLI harness checks 13 managed-table scenarios against the matching 2.0
-engine. Next come 9 decimal-result scenarios: NUMERIC results wider than 38
-digits and the casts that read them. The checks of `sum()` and `avg()` over
-BIGINT expect what the driver under test declares. A decimal256 result must be
-rejected with the hint; a decimal128 result must be read exactly. Then it checks 7 live-table and 6
-unmanaged-table scenarios, the latter including an unmanaged foreign index. The
+engine. Next come 22 decimal-result scenarios: NUMERIC results wider than 38
+digits and the casts that read them, and unconstrained NUMERIC results. Those
+are read with the default `unconstrained_numeric`, another type and `''`, and
+cover rounding, overflow, `LIMIT 0`, explicit casts and nested values. The checks
+of `sum()` and `avg()` over BIGINT expect what the driver under test declares. A
+decimal256 result must be rejected with the hint; a decimal128 result must be
+read exactly. Then it checks 7 live-table and 6 unmanaged-table scenarios, the
+latter including an unmanaged foreign index, and 6 foreign-index discovery
+scenarios: a scan registers only the index it names, never an index shaped like
+the driver's Flex probe, and a managed copy of another index fails only the
+scans that name it. The
 managed, live and unmanaged sets check physical column types and every value in
 10,003 rows. The live and unmanaged checks write application HASHes
 with redis-py, which trusts `SSL_CERT_FILE` (set by `software-setup.sh`), and
@@ -293,13 +336,15 @@ names the driver commit and the failed jobs and steps. Later failures comment
 on it, and the next passing nightly closes it. Its `dev`
 artifacts are not release artifacts; `DRIVER_REVISION` records the driver
 commit actually built. A manual run can test another driver branch or tag
-through the `driver_ref` input. The source
+through the `driver_ref` input. Drivers before v0.0.34 refuse the
+`adbc.redis.unconstrained_numeric` option that scans set by default, so with
+them only scans passing `unconstrained_numeric := ''` work. The source
 was extracted from `redis/redis-adbc-driver` at
 `cacae16c637bd5459a43f9e794e8c80f7fafa08f`; existing Apache-2.0 notices are retained.
 Initialize driver without recursively checking out its historical submodules.
 
 Each driver release gets a matching extension release with the same version:
-extension `v0.0.32` embeds driver `v0.0.32`. The daily `Driver release`
+extension `v0.0.34` embeds driver `v0.0.34`. The daily `Driver release`
 workflow takes the latest `adbc-driver-redis` version on PyPI, which is
 published only after the driver's own release gates pass. It builds and tests
 the extension with that driver tag on Linux amd64/arm64 and macOS arm64. Only if

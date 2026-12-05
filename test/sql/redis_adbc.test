@@ -21,7 +21,7 @@ SELECT * FROM redis_adbc_scan('https://localhost', 'SELECT 1');
 ----
 requires a redis
 
-# The experimental Redis Flex opt-in is a keyword-only BOOLEAN, checked before connecting.
+# The Redis Flex opt-in is a keyword-only BOOLEAN, checked before connecting.
 statement error
 SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := NULL);
 ----
@@ -121,6 +121,44 @@ connection refused
 
 statement error
 SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', live_tables := true, foreign_indexes := 'unmanaged');
+----
+connection refused
+
+# The type of value-dependent NUMERIC results is a keyword-only VARCHAR: a
+# NUMERIC(p,s) that DuckDB decimals hold, or '' to keep the driver's refusal.
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', unconstrained_numeric := NULL);
+----
+unconstrained_numeric must not be NULL
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', unconstrained_numeric := 'DOUBLE PRECISION');
+----
+unconstrained_numeric must be a NUMERIC(p,s) or ''
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', unconstrained_numeric := 'NUMERIC');
+----
+unconstrained_numeric must be a NUMERIC(p,s) or ''
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', unconstrained_numeric := 'NUMERIC(76,16)');
+----
+must have a precision from 1 to 38
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', unconstrained_numeric := 'NUMERIC(10,12)');
+----
+must have a precision from 1 to 38
+
+# The embedded driver accepts the type before dialing.
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', unconstrained_numeric := ' decimal( 20 , 4 ) ');
+----
+connection refused
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', unconstrained_numeric := '');
 ----
 connection refused
 

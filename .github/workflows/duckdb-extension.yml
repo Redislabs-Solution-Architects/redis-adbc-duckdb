@@ -135,7 +135,7 @@ jobs:
         if: always() && runner.os == 'Linux'
         run: make -C driver/go redis-down
       # Redis Flex checks for redis_adbc_scan(..., flex := true), which selects
-      # the embedded driver's experimental adbc.redis.flex mode, and for the
+      # the embedded driver's adbc.redis.flex mode, and for the
       # table modes on Flex: an application index read as an unmanaged foreign
       # index, and live tables refused. They run after the RAM cluster is
       # removed, so the runner hosts one Redis Software cluster at a time, in
@@ -230,7 +230,7 @@ jobs:
           source driver/go/build/flex-test.env
           # Only the Flex database is up; skip the RAM scenarios.
           unset REDIS_URI
-          label='Redis Flex (experimental, `flex := true`)'
+          label='Redis Flex (`flex := true` and detection)'
           if python duckdb-extension/verify_cli.py | tee "$RUNNER_TEMP/redis-flex-cli.log"; then
             # One summary line per scenario set.
             grep 'scenarios passed' "$RUNNER_TEMP/redis-flex-cli.log" | while IFS= read -r line; do
