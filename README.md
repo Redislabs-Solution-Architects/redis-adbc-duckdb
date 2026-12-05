@@ -113,10 +113,24 @@ required symbols as configured by its extension build tools.
   its precision and scale from its values, so the driver can't describe it
   before executing
   ([redis/redis-adbc-driver#824](https://github.com/redis/redis-adbc-driver/issues/824)).
-  The scan fails at schema discovery with an error that names the column;
-  cast it in the Redis query, for example `CAST(x / 3 AS NUMERIC(38,9))`. Such
-  values inside `ARRAY` or `ROW` results are `NUMERIC(76,16)`, which the scan
-  rejects with the decimal error.
+  The scan reads such result columns as `NUMERIC(38,16)` by setting the
+  driver's `adbc.redis.unconstrained_numeric`
+  ([redis/redis-adbc-driver#857](https://github.com/redis/redis-adbc-driver/issues/857)),
+  which converts each one as a cast to that type would, so the results can
+  stream. Values round to 16 decimal places, half away from zero, and keep only
+  the digits the expression computes: `max(CAST(v AS NUMERIC) / 3)` over a
+  BIGINT holding 2^62 reads as `1537228672809129301.3333333330000000`. A value
+  with more than 22 integer digits fails with `numeric field overflow`. Only
+  the returned columns are converted; `WHERE`, subqueries and the expressions
+  inside the query see exact values. Pass
+  `unconstrained_numeric := 'NUMERIC(p,s)'` for another type, with a precision
+  from 1 to 38, or `unconstrained_numeric := ''` to keep the driver's refusal,
+  which fails the scan at schema discovery with an error that names the column;
+  then cast it in the Redis query, for example `CAST(x / 3 AS NUMERIC(38,9))`.
+  Released extensions up to v0.0.34 don't set the option and always fail these
+  scans. Declared `NUMERIC(p,s)` columns and explicit casts are unchanged, and
+  so are such values inside `ARRAY` or `ROW` results: they are
+  `NUMERIC(76,16)`, which the scan rejects with the decimal error.
 - SQL inside the function runs in the Redis driver and may use Search pushdown.
   DuckDB applies surrounding filters, projections, joins and aggregates locally.
   Put predicates in the remote SQL when remote execution matters.
@@ -281,8 +295,10 @@ container turns healthy, before the management API is ready. It then fails with
 from the container's current state.
 
 The CLI harness checks 13 managed-table scenarios against the matching 2.0
-engine. Next come 11 decimal-result scenarios: NUMERIC results wider than 38
-digits, unconstrained NUMERIC results, and the casts that read them. The checks
+engine. Next come 22 decimal-result scenarios: NUMERIC results wider than 38
+digits and the casts that read them, and unconstrained NUMERIC results. Those
+are read with the default `unconstrained_numeric`, another type and `''`, and
+cover rounding, overflow, `LIMIT 0`, explicit casts and nested values. The checks
 of `sum()` and `avg()` over BIGINT expect what the driver under test declares. A
 decimal256 result must be rejected with the hint; a decimal128 result must be
 read exactly. Then it checks 7 live-table and 6 unmanaged-table scenarios, the
@@ -320,7 +336,9 @@ names the driver commit and the failed jobs and steps. Later failures comment
 on it, and the next passing nightly closes it. Its `dev`
 artifacts are not release artifacts; `DRIVER_REVISION` records the driver
 commit actually built. A manual run can test another driver branch or tag
-through the `driver_ref` input. The source
+through the `driver_ref` input. Drivers before v0.0.34 refuse the
+`adbc.redis.unconstrained_numeric` option that scans set by default, so with
+them only scans passing `unconstrained_numeric := ''` work. The source
 was extracted from `redis/redis-adbc-driver` at
 `cacae16c637bd5459a43f9e794e8c80f7fafa08f`; existing Apache-2.0 notices are retained.
 Initialize driver without recursively checking out its historical submodules.

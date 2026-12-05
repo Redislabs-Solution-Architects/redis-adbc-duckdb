@@ -12,6 +12,7 @@
 #include "duckdb/main/settings.hpp"
 
 #include <algorithm>
+#include <regex>
 
 extern "C" {
 AdbcStatusCode AdbcDriverRedisInit(int version, void *driver, AdbcError *error);
@@ -39,6 +40,12 @@ struct RedisOptions {
   // adbc.redis.foreign_indexes with foreign_indexes_mode=unmanaged: application
   // Search indexes in redis_foreign, registered without copying their HASHes.
   bool unmanaged_foreign_indexes = false;
+  // adbc.redis.unconstrained_numeric: the NUMERIC(p,s) that value-dependent
+  // NUMERIC result columns get, so the driver describes them at bind and they
+  // stream. Empty keeps the driver's refusal to describe them.
+  string unconstrained_numeric = "NUMERIC(38,16)";
+  uint64_t unconstrained_precision = 38;
+  uint64_t unconstrained_scale = 16;
 };
 
 struct RedisError {
@@ -64,8 +71,16 @@ struct RedisError {
       } else if (!options.unmanaged_foreign_indexes && message.find("table \"redis_foreign\".") != string::npos) {
         message += " (pass foreign_indexes := 'unmanaged' to redis_adbc_scan)";
       } else if (message.find("ExecuteSchema can't describe result column") != string::npos) {
-        // The scan binds from ExecuteSchema, so only the cast applies here.
-        message += " (redis_adbc_scan needs the schema before it executes: cast the column in the Redis query)";
+        // The scan binds from ExecuteSchema, so reading the executed result's
+        // schema, which the driver suggests, doesn't apply here.
+        message += " (redis_adbc_scan needs the schema before it executes: cast the column in the Redis query, "
+                   "or pass unconstrained_numeric := 'NUMERIC(p,s)')";
+      } else if (!options.unconstrained_numeric.empty() && message.find("numeric field overflow") != string::npos &&
+                 message.find("precision " + to_string(options.unconstrained_precision) + ", scale " +
+                              to_string(options.unconstrained_scale)) != string::npos) {
+        message += " (redis_adbc_scan reads value-dependent NUMERIC results as unconstrained_numeric := '" +
+                   options.unconstrained_numeric +
+                   "': pass a type with more integer digits, or cast the column in the Redis query)";
       }
       throw IOException("redis_adbc: %s", message);
     }
@@ -104,6 +119,12 @@ struct RedisSession {
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes_mode", "unmanaged", &error.value));
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes_discovery", "reference", &error.value));
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes", "true", &error.value));
+    }
+    if (!options.unconstrained_numeric.empty()) {
+      // A database option, so the bind's ExecuteSchema and the execution on a
+      // fresh connection declare the same type.
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.unconstrained_numeric",
+                                           options.unconstrained_numeric.c_str(), &error.value));
     }
     error.Check(driver.DatabaseInit(&database, &error.value));
     error.Check(driver.ConnectionNew(&connection, &error.value));
@@ -167,6 +188,32 @@ const Value *NamedParameter(TableFunctionBindInput &input, const char *name) {
   return &entry->second;
 }
 
+// Reads unconstrained_numeric: NUMERIC(p,s), DECIMAL(p,s) or DEC(p,s), with
+// scale 0 if omitted, or '' to keep the driver's refusal. The driver takes up
+// to 76 digits, but DuckDB decimals hold at most 38.
+void ParseUnconstrainedNumeric(const string &value, RedisOptions &options) {
+  options.unconstrained_numeric.clear();
+  if (value.empty()) {
+    return;
+  }
+  static const std::regex type(R"(^\s*(?:NUMERIC|DECIMAL|DEC)\s*\(\s*(\d{1,9})\s*(?:,\s*(\d{1,9})\s*)?\)\s*$)",
+                               std::regex::icase);
+  std::smatch match;
+  if (!std::regex_match(value, match, type)) {
+    throw InvalidInputException("redis_adbc_scan unconstrained_numeric must be a NUMERIC(p,s) or '', not '%s'", value);
+  }
+  auto precision = std::stoull(match[1].str());
+  auto scale = match[2].matched ? std::stoull(match[2].str()) : 0;
+  if (precision < 1 || precision > 38 || scale > precision) {
+    throw InvalidInputException("redis_adbc_scan unconstrained_numeric '%s' must have a precision from 1 to 38, "
+                                "which DuckDB decimals hold, and a scale no larger than the precision",
+                                value);
+  }
+  options.unconstrained_precision = precision;
+  options.unconstrained_scale = scale;
+  options.unconstrained_numeric = "NUMERIC(" + to_string(precision) + "," + to_string(scale) + ")";
+}
+
 RedisOptions BindOptions(TableFunctionBindInput &input) {
   RedisOptions options;
   auto flex = NamedParameter(input, "flex");
@@ -182,6 +229,10 @@ RedisOptions BindOptions(TableFunctionBindInput &input) {
     options.unmanaged_foreign_indexes = true;
   } else if (mode != "none") {
     throw InvalidInputException("redis_adbc_scan foreign_indexes must be 'none' or 'unmanaged'");
+  }
+  auto numeric = NamedParameter(input, "unconstrained_numeric");
+  if (numeric) {
+    ParseUnconstrainedNumeric(StringValue::Get(*numeric), options);
   }
   return options;
 }
@@ -340,10 +391,12 @@ void LoadRedis(ExtensionLoader &loader) {
   scan.GetSignature().AddKeywordOnly("flex", LogicalType::BOOLEAN, Value::BOOLEAN(false));
   scan.GetSignature().AddKeywordOnly("live_tables", LogicalType::BOOLEAN, Value::BOOLEAN(false));
   scan.GetSignature().AddKeywordOnly("foreign_indexes", LogicalType::VARCHAR, Value("none"));
+  scan.GetSignature().AddKeywordOnly("unconstrained_numeric", LogicalType::VARCHAR, Value("NUMERIC(38,16)"));
 #else
   scan.named_parameters["flex"] = LogicalType::BOOLEAN;
   scan.named_parameters["live_tables"] = LogicalType::BOOLEAN;
   scan.named_parameters["foreign_indexes"] = LogicalType::VARCHAR;
+  scan.named_parameters["unconstrained_numeric"] = LogicalType::VARCHAR;
 #endif
   scan.projection_pushdown = false;
   scan.filter_pushdown = false;

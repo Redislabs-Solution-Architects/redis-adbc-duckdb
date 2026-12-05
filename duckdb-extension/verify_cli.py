@@ -123,11 +123,14 @@ def decimal_results():
     range. Whether sum(bigint) and avg(bigint) are that wide depends on the
     driver under test: v0.0.32 declares them as NUMERIC(76,0) and
     NUMERIC(76,16), in Arrow decimal256, and v0.0.33 and later as
-    NUMERIC(38,0) and NUMERIC(35,16) (redis/redis-adbc-driver#823). So the checks ask the
-    fixture library, which CI builds from the same driver as the extension.
+    NUMERIC(38,0) and NUMERIC(35,16) (redis/redis-adbc-driver#823). So the
+    checks ask the fixture library, which CI builds from the same driver as the
+    extension.
     An unconstrained NUMERIC takes its type from its values, so the driver
-    can't describe it before executing (redis/redis-adbc-driver#824), and the
-    scan asks for a cast.
+    can't describe it before executing (redis/redis-adbc-driver#824). The scan
+    declares one with the driver's adbc.redis.unconstrained_numeric
+    (redis/redis-adbc-driver#857): unconstrained_numeric, NUMERIC(38,16) by
+    default, or '' for the refusal, which asks for a cast.
     """
     uri = os.environ["REDIS_URI"]
     library = os.environ["REDIS_ADBC_LIBRARY"]
@@ -135,8 +138,12 @@ def decimal_results():
     run = cli_runner()
     big = 2 ** 62
 
-    def scan(query):
-        return f"redis_adbc_scan({literal(uri)}, {literal(query)})"
+    def scan(query, numeric=None):
+        option = "" if numeric is None else f", unconstrained_numeric := {literal(numeric)}"
+        return f"redis_adbc_scan({literal(uri)}, {literal(query)}{option})"
+
+    def describe(query, numeric=None):
+        return [row[:2] for row in run(f"DESCRIBE SELECT * FROM {scan(query, numeric)}")]
 
     def expect(cur, query, column, integer):
         """Check a driver-typed aggregate whose exact value is `integer`."""
@@ -175,12 +182,36 @@ def decimal_results():
                 assert run(f"SELECT * FROM {scan('SELECT CAST(CAST(1.5 AS NUMERIC(76,40)) AS DOUBLE PRECISION) AS x')}") == [["1.5"]]
                 # Narrower NUMERIC results need no cast.
                 assert run(f"SELECT * FROM {scan('SELECT CAST(1 AS NUMERIC(20,2)) AS x')}") == [["1.00"]]
-                # A value-dependent NUMERIC needs a cast, which is exact.
-                run(f"SELECT * FROM {scan(f'SELECT max(CAST(v AS NUMERIC) / 3) AS x FROM public.{name}')}",
-                    error=['result column "x": an unconstrained NUMERIC', "cast the column in the Redis query"])
-                third = scan(f"SELECT CAST(max(CAST(v AS NUMERIC) / 3) AS NUMERIC(38,9)) AS x FROM public.{name}")
-                assert run(f"SELECT * FROM {third}") == [[f"{big // 3}.333333333"]]
-                print(f"11 decimal-result CLI scenarios passed; the driver returns sum(bigint) as {sum_type} "
+                # A value-dependent NUMERIC gets unconstrained_numeric, by default
+                # NUMERIC(38,16), as if cast to it: the quotient keeps the digits
+                # the division computes (nine here) and pads them to the scale.
+                third = f"SELECT max(CAST(v AS NUMERIC) / 3) AS x FROM public.{name}"
+                assert describe(third) == [["x", "DECIMAL(38,16)"]]
+                assert run(f"SELECT * FROM {scan(third)}") == [[f"{big // 3}.3333333330000000"]]
+                assert describe(f"{third} LIMIT 0") == [["x", "DECIMAL(38,16)"]]
+                assert run(f"SELECT count(*) FROM {scan(f'{third} LIMIT 0')}") == [["0"]]
+                assert describe(third, "NUMERIC(38,9)") == [["x", "DECIMAL(38,9)"]]
+                assert run(f"SELECT * FROM {scan(third, 'NUMERIC(38,9)')}") == [[f"{big // 3}.333333333"]]
+                # Halves round away from zero.
+                quarter = "SELECT CAST(1 AS NUMERIC) / 4 AS x, CAST(-1 AS NUMERIC) / 4 AS y"
+                assert run(f"SELECT * FROM {scan(quarter, 'dec(5,1)')}") == [["0.3", "-0.3"]]
+                # More integer digits than the type holds fail, naming the parameter.
+                wide = f"SELECT max(CAST(v AS NUMERIC) * 10000 / 1) AS x FROM public.{name}"
+                run(f"SELECT * FROM {scan(wide)}",
+                    error=["numeric field overflow", "unconstrained_numeric := 'NUMERIC(38,16)'"])
+                assert run(f"SELECT * FROM {scan(wide, 'NUMERIC(38,0)')}") == [[str(big * 10000)]]
+                # Explicit casts and declared types are unchanged; nested values
+                # keep the driver's 76-digit fallback.
+                cast = f"SELECT CAST(max(CAST(v AS NUMERIC) / 3) AS NUMERIC(38,9)) AS x, sum(v) AS s FROM public.{name}"
+                assert describe(cast) == [["x", "DECIMAL(38,9)"], ["s", f"DECIMAL({sum_type.precision},0)"]]
+                run(f"SELECT * FROM {scan('SELECT ARRAY[CAST(1 AS NUMERIC) / 3] AS x')}",
+                    error=['column "x" contains NUMERIC(76,16)'])
+                # '' keeps the driver's refusal, and the cast it asks for is exact.
+                run(f"SELECT * FROM {scan(third, '')}",
+                    error=['result column "x": an unconstrained NUMERIC', "cast the column in the Redis query",
+                           "or pass unconstrained_numeric := 'NUMERIC(p,s)'"])
+                assert run(f"SELECT * FROM {scan(cast, '')}") == [[f"{big // 3}.333333333", str(3 * big)]]
+                print(f"22 decimal-result CLI scenarios passed; the driver returns sum(bigint) as {sum_type} "
                       f"and avg(bigint) as {avg_type}")
             finally:
                 cur.execute(f"DROP TABLE public.{name}")
