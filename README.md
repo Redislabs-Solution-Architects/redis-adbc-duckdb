@@ -390,9 +390,13 @@ includes the release has deployed, and a newer release supersedes it. An issue
 closed by hand stays closed. If the check itself fails, the run opens a
 "Community registry check failed" issue labeled `driver-release-failure`.
 
-The registry serves `v0.0.32` (`be51560`), from
-[duckdb/community-extensions#3853](https://github.com/duckdb/community-extensions/pull/3853).
-It merged and deployed on 2026-12-03, and `registry/description.yml` mirrors
-that entry. It replaced `v0.0.31` (`055dfaa`,
+`v0.0.34` (`5a81f28`) is submitted in
+[duckdb/community-extensions#3891](https://github.com/duckdb/community-extensions/pull/3891),
+and `registry/description.yml` mirrors that entry. It is the first release with
+`live_tables` and `foreign_indexes`, so its `extended_description` says that
+application HASHes can be read in place. Until it deploys, the registry serves
+`v0.0.32` (`be51560`), from
+[duckdb/community-extensions#3853](https://github.com/duckdb/community-extensions/pull/3853),
+which merged and deployed on 2026-12-03. That replaced `v0.0.31` (`055dfaa`,
 [duckdb/community-extensions#3815](https://github.com/duckdb/community-extensions/pull/3815)),
 which predates version stamping, so DuckDB reported its version as `v0.1.0`.
