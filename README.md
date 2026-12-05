@@ -11,7 +11,8 @@ SELECT * FROM redis_adbc_scan(
 ```
 
 Extension versions match the embedded driver release: `v0.0.34` embeds Redis
-ADBC driver `v0.0.34`. There are three ways to install it:
+ADBC driver `v0.0.34`, and `v0.0.34-1`, an extension-only release, embeds the
+same driver. There are three ways to install it:
 
 - **Community registry.** `INSTALL redis_adbc FROM community; LOAD redis_adbc;`
   installs the registry's DuckDB 2.0.1 build of the commit its entry names, where
@@ -127,7 +128,7 @@ required symbols as configured by its extension build tools.
   from 1 to 38, or `unconstrained_numeric := ''` to keep the driver's refusal,
   which fails the scan at schema discovery with an error that names the column;
   then cast it in the Redis query, for example `CAST(x / 3 AS NUMERIC(38,9))`.
-  Released extensions up to v0.0.34 don't set the option and always fail these
+  Extensions before v0.0.34-1 don't set the option and always fail these
   scans. Declared `NUMERIC(p,s)` columns and explicit casts are unchanged, and
   so are such values inside `ARRAY` or `ROW` results: they are
   `NUMERIC(76,16)`, which the scan rejects with the decimal error.
@@ -190,9 +191,9 @@ SELECT * FROM redis_adbc_scan(
   indexes that have been read. Registration writes driver metadata only; source
   HASHes and indexes are not changed. An index registered as a managed foreign
   copy fails the scans that name it until that registration is dropped, because
-  the driver does not switch modes; other scans are unaffected. (Released
-  extensions up to v0.0.34 register every new index on each connection, and
-  v0.0.32 also failed every such scan while any managed copy existed,
+  the driver does not switch modes; other scans are unaffected. (Extensions
+  before v0.0.34-1 register every new index on each connection, and v0.0.32
+  also failed every such scan while any managed copy existed,
   [redis/redis-adbc-driver#811](https://github.com/redis/redis-adbc-driver/issues/811).)
   See [unmanaged tables](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/unmanaged-tables.md).
 - A foreign table's columns are set when it is registered: the index's
