@@ -30,7 +30,8 @@ using RedisColumnName = string;
 // Driver modes a scan selects. Each is a database option, so schema discovery
 // and execution both set it. Managed tables, the default, need none.
 struct RedisOptions {
-  // adbc.redis.flex: the driver's experimental Redis Software Flex mode.
+  // adbc.redis.flex=true: the driver's Redis Software Flex mode, without the
+  // detection the driver's default (auto) runs on each new database handle.
   bool flex = false;
   // adbc.redis.live_tables: registered application-owned HASHes in redis_live
   // and named live schemas.
@@ -62,6 +63,9 @@ struct RedisError {
         message += " (pass live_tables := true to redis_adbc_scan)";
       } else if (!options.unmanaged_foreign_indexes && message.find("table \"redis_foreign\".") != string::npos) {
         message += " (pass foreign_indexes := 'unmanaged' to redis_adbc_scan)";
+      } else if (message.find("ExecuteSchema can't describe result column") != string::npos) {
+        // The scan binds from ExecuteSchema, so only the cast applies here.
+        message += " (redis_adbc_scan needs the schema before it executes: cast the column in the Redis query)";
       }
       throw IOException("redis_adbc: %s", message);
     }
@@ -87,15 +91,18 @@ struct RedisSession {
     error.Check(driver.DatabaseSetOption(&database, "uri", uri.c_str(), &error.value));
     error.Check(driver.DatabaseSetOption(&database, "adbc.redis.stream_results", "true", &error.value));
     if (options.flex) {
-      // Tables created in Flex mode need it on every open.
+      // Users who may not run the driver's detection need it on every open.
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.flex", "true", &error.value));
     }
     if (options.live_tables) {
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.live_tables", "true", &error.value));
     }
     if (options.unmanaged_foreign_indexes) {
-      // Select the mode before enabling discovery.
+      // Select the mode before enabling discovery. A scan registers only the
+      // redis_foreign tables its query names, not every application index the
+      // driver's default discovery would register on each open.
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes_mode", "unmanaged", &error.value));
+      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes_discovery", "reference", &error.value));
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.foreign_indexes", "true", &error.value));
     }
     error.Check(driver.DatabaseInit(&database, &error.value));

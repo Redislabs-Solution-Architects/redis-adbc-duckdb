@@ -121,10 +121,13 @@ def decimal_results():
     The scan rejects decimals wider than 38 digits with an error that names the
     column and a cast, and the casts it suggests stay exact past the BIGINT
     range. Whether sum(bigint) and avg(bigint) are that wide depends on the
-    driver under test. v0.0.32 declares them as NUMERIC(76,0) and
-    NUMERIC(76,16), in Arrow decimal256, and redis/redis-adbc-driver#823
-    proposes the at most 38 digits they can reach. So the checks ask the
+    driver under test: v0.0.32 declares them as NUMERIC(76,0) and
+    NUMERIC(76,16), in Arrow decimal256, and v0.0.33 as NUMERIC(38,0) and
+    NUMERIC(35,16) (redis/redis-adbc-driver#823). So the checks ask the
     fixture library, which CI builds from the same driver as the extension.
+    An unconstrained NUMERIC takes its type from its values, so the driver
+    can't describe it before executing (redis/redis-adbc-driver#824), and the
+    scan asks for a cast.
     """
     uri = os.environ["REDIS_URI"]
     library = os.environ["REDIS_ADBC_LIBRARY"]
@@ -172,7 +175,12 @@ def decimal_results():
                 assert run(f"SELECT * FROM {scan('SELECT CAST(CAST(1.5 AS NUMERIC(76,40)) AS DOUBLE PRECISION) AS x')}") == [["1.5"]]
                 # Narrower NUMERIC results need no cast.
                 assert run(f"SELECT * FROM {scan('SELECT CAST(1 AS NUMERIC(20,2)) AS x')}") == [["1.00"]]
-                print(f"9 decimal-result CLI scenarios passed; the driver returns sum(bigint) as {sum_type} "
+                # A value-dependent NUMERIC needs a cast, which is exact.
+                run(f"SELECT * FROM {scan(f'SELECT max(CAST(v AS NUMERIC) / 3) AS x FROM public.{name}')}",
+                    error=['result column "x": an unconstrained NUMERIC', "cast the column in the Redis query"])
+                third = scan(f"SELECT CAST(max(CAST(v AS NUMERIC) / 3) AS NUMERIC(38,9)) AS x FROM public.{name}")
+                assert run(f"SELECT * FROM {third}") == [[f"{big // 3}.333333333"]]
+                print(f"11 decimal-result CLI scenarios passed; the driver returns sum(bigint) as {sum_type} "
                       f"and avg(bigint) as {avg_type}")
             finally:
                 cur.execute(f"DROP TABLE public.{name}")
@@ -257,6 +265,78 @@ def unmanaged_tables():
                 with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
                     with foreign.cursor() as foreign_cur:
                         foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
+
+
+def foreign_discovery():
+    """Foreign-index discovery registers only what a scan names.
+
+    redis_adbc_scan(..., foreign_indexes := 'unmanaged') sets the driver's
+    adbc.redis.foreign_indexes_discovery=reference (redis/redis-adbc-driver#811).
+    The other application indexes stay unregistered, and so does an index shaped
+    like the driver's Flex detection probe, which the driver never treats as an
+    application index (redis/redis-adbc-driver#812). A managed foreign copy of
+    another index fails only scans that name it.
+    """
+    uri = os.environ["REDIS_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    read, other, copied = (f"duckdb_discovery_{role}_{suffix}" for role in ("read", "other", "copied"))
+    probe = f"adbc:flex-probe:{uuid.uuid4()}"
+    run = cli_runner()
+    app = application_client(uri)
+    unmanaged = {"uri": uri, "adbc.redis.foreign_indexes_mode": "unmanaged", "adbc.redis.foreign_indexes": "true",
+                 "adbc.redis.foreign_indexes_discovery": "existing"}
+    managed = {"uri": uri, "adbc.redis.foreign_indexes": "true", "adbc.redis.foreign_indexes_discovery": "reference"}
+
+    def registered():
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=unmanaged, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'redis_foreign'")
+                return {row[0] for row in cur.fetchall()} & {read, other, copied, probe}
+
+    # Shaped like the driver's probe: an empty HASH index with a SORTABLE NUMERIC field.
+    app.execute_command("FT.CREATE", probe, "ON", "HASH", "PREFIX", 1, probe + ":", "SCHEMA", "n", "NUMERIC", "SORTABLE")
+    for index in (read, other, copied):
+        app.execute_command("FT.CREATE", index, "ON", "HASH", "PREFIX", 1, index + ":", "SCHEMA", "n", "NUMERIC")
+        writes = app.pipeline(transaction=False)
+        for i in range(3):
+            writes.hset(f"{index}:{i}", "n", i)
+        writes.execute()
+    try:
+        # A managed foreign copy of another index, written by a managed-mode reader.
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=managed, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT count(*) FROM redis_foreign.{copied}")
+                assert cur.fetchall() == [(3,)]
+
+        def scan(table, column="count(*)"):
+            query = literal(f"SELECT {column} FROM redis_foreign.{table}")
+            return f"SELECT * FROM redis_adbc_scan({literal(uri)}, {query}, foreign_indexes := 'unmanaged')"
+
+        assert run(scan(read)) == [["3"]]
+        assert run(scan(read, "sum(n)")) == [["3"]]
+        # Only the index the scans named is registered: not the other application
+        # index, nor the probe-shaped one, and the managed copy stays managed.
+        assert registered() == {read, copied}, registered()
+        run(scan(f'"{probe}"'), error="does not exist")
+        run(scan(copied), error="ownership mode differs")
+        assert registered() == {read, copied}, registered()
+        print("6 foreign-index discovery CLI scenarios passed")
+    finally:
+        for index in (read, other, copied):
+            for keys in batched(app.scan_iter(f"{index}:*", count=1000), 1000):
+                app.delete(*keys)
+            app.execute_command("FT.DROPINDEX", index)
+        app.execute_command("FT.DROPINDEX", probe)
+        # Unmanaged registrations, including any a failed check left behind.
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=unmanaged, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                for table in (read, other, f'"{probe}"'):
+                    cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{table}")
+        # redis_foreign is read-only in managed mode: an explicit refresh removes
+        # the copy of an index that no longer exists.
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=managed, autocommit=True) as conn:
+            conn.adbc_connection.set_options(**{"adbc.redis.foreign_indexes_refresh": "true"})
 
 
 def driver_detects_flex(library, uri):
@@ -381,6 +461,7 @@ if __name__ == "__main__":
         decimal_results()
         live_tables()
         unmanaged_tables()
+        foreign_discovery()
     if os.environ.get("REDIS_FLEX_URI"):
         flex()
         flex_table_modes()

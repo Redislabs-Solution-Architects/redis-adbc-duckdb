@@ -21,7 +21,7 @@ SELECT * FROM redis_adbc_scan('https://localhost', 'SELECT 1');
 ----
 requires a redis
 
-# The experimental Redis Flex opt-in is a keyword-only BOOLEAN, checked before connecting.
+# The Redis Flex opt-in is a keyword-only BOOLEAN, checked before connecting.
 statement error
 SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', flex := NULL);
 ----
