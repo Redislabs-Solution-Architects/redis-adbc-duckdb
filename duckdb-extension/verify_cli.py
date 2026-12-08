@@ -484,6 +484,51 @@ def flex_table_modes():
                 foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
 
 
+def bound_params():
+    """Bind query parameters with params := row(...), as one Arrow row."""
+    uri = os.environ["REDIS_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    name = "duckdb_params_" + uuid.uuid4().hex
+    run = cli_runner()
+
+    def scan(query, params=None):
+        option = "" if params is None else f", params := {params}"
+        return f"redis_adbc_scan({literal(uri)}, {literal(query)}{option})"
+
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.adbc_ingest(name, fixture_table(), mode="create")
+            try:
+                by_id = f"SELECT label, id FROM public.{name} WHERE id = $1"
+                assert run(f"SELECT * FROM {scan(by_id, 'row(42)')}") == [["row-42-é", "42"]]
+                # ? placeholders are numbered as they appear.
+                between = f"SELECT id FROM public.{name} WHERE id > ? AND id < ? ORDER BY id"
+                assert run(f"SELECT * FROM {scan(between, 'row(10, 13)')}") == [["11"], ["12"]]
+                # A value stays a value: quotes in it are not SQL.
+                by_label = f"SELECT id FROM public.{name} WHERE label = $1"
+                assert run(f"SELECT * FROM {scan(by_label, 'row(' + literal('row-42-é') + ')')}") == [["42"]]
+                injection = "row(" + literal("' OR 1=1 --") + ")"
+                assert run(f"SELECT count(*) FROM {scan(by_label, injection)}") == [["0"]]
+                # A placeholder takes its bound value's type, so the schema is
+                # described before execution.
+                typed = "SELECT $1 AS n, $2 AS s, $3 AS b, $4 AS d, $5 AS day"
+                values = "row(42::BIGINT, 'é', true, 1.25::DECIMAL(12,2), DATE '2026-10-20')"
+                assert [row[:2] for row in run(f"DESCRIBE SELECT * FROM {scan(typed, values)}")] == [
+                    ["n", "BIGINT"], ["s", "VARCHAR"], ["b", "BOOLEAN"], ["d", "DECIMAL(12,2)"], ["day", "DATE"]]
+                assert run(f"SELECT * FROM {scan(typed, values)}") == [["42", "é", "true", "1.25", "2026-10-20"]]
+                assert run(f"SELECT * FROM {scan('SELECT $1 IS NULL AS n', 'row(NULL::VARCHAR)')}") == [["true"]]
+                # DuckDB's own prepared parameters can feed the row.
+                assert run(f"PREPARE q AS SELECT * FROM {scan(by_id, 'row(?)')}; EXECUTE q(42); EXECUTE q(43)") == [
+                    ["row-42-é", "42"], ["row-43-é", "43"]]
+                run(f"SELECT * FROM {scan(by_id)}", error="none are bound")
+                run(f"SELECT * FROM {scan(by_id, '42')}", error="params must be a row of values")
+                run(f"SELECT * FROM {scan(f'DELETE FROM public.{name} WHERE id = $1', 'row(42)')}", error="exactly one SELECT")
+                assert run(f"SELECT count(*) FROM {scan(f'SELECT * FROM public.{name}')}") == [[str(ROWS)]]
+                print("10 bound-parameter CLI scenarios passed")
+            finally:
+                cur.execute(f"DROP TABLE public.{name}")
+
+
 if __name__ == "__main__":
     if not os.environ.get("REDIS_URI") and not os.environ.get("REDIS_FLEX_URI"):
         raise SystemExit("set REDIS_URI, REDIS_FLEX_URI or both")
@@ -493,6 +538,7 @@ if __name__ == "__main__":
         live_tables()
         unmanaged_tables()
         foreign_discovery()
+        bound_params()
     if os.environ.get("REDIS_FLEX_URI"):
         flex()
         flex_table_modes()

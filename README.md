@@ -10,6 +10,11 @@ SELECT * FROM redis_adbc_scan(
 );
 ```
 
+`params := row(...)` binds values to the query's placeholders; see
+[Bound parameters](#bound-parameters). `redis_adbc` reads only. It is not
+Query.Farm's `adbc_scanner`, a separate extension that can also reach Redis
+through this driver; see [redis_adbc or adbc_scanner](#redis_adbc-or-adbc_scanner).
+
 Extension versions match the embedded driver release: `v0.0.34` embeds Redis
 ADBC driver `v0.0.34`, and `v0.0.34-1`, an extension-only release, embeds the
 same driver. There are three ways to install it:
@@ -30,6 +35,27 @@ and query performance factor (QPF) set to **4×** where supported.
 Search is required; 4× QPF is recommended for concurrent query performance
 and needs sufficient server CPU capacity. Configure these on the Redis server;
 see [server requirements](https://github.com/redis/redis-adbc-driver/blob/main/docs/driver-reference.md#server-requirements).
+
+## redis_adbc or adbc_scanner
+
+Two DuckDB extensions reach Redis through the same Redis ADBC driver. They are
+separate projects with different SQL: functions and options from one don't
+work in the other.
+
+| | `redis_adbc` (this repository) | Query.Farm `adbc_scanner` |
+|---|---|---|
+| What it is | A Redis-only extension with the driver built in | A general ADBC client that loads any ADBC driver at runtime |
+| Install | `INSTALL redis_adbc FROM community`, nothing else | Query.Farm's signed repository, plus the Redis driver library installed separately |
+| Versions | Each release embeds one driver release | The extension and the driver are installed and upgraded separately |
+| SQL | `redis_adbc_scan(uri, sql, ...)` | `ATTACH '...' AS r (TYPE adbc, driver 'redis')`, then `r.public.orders`, `adbc_scan`, `adbc_execute` and `adbc_insert` |
+| Reads | One SELECT per scan, streamed, with bound parameters | Attached tables, read in parallel from `READ_ONLY` attachments, or SQL through `adbc_scan` |
+| Writes | None | DDL, DML, `INSERT INTO`, `CREATE TABLE AS` and Arrow ingestion |
+
+Use `redis_adbc` to query Redis from DuckDB with nothing else to install. Use
+`adbc_scanner` to attach Redis as a DuckDB catalog or to write to it; the
+driver's [DuckDB guide](https://github.com/redis/redis-adbc-driver/blob/main/docs/duckdb.md)
+covers it. Neither has multi-statement transactions, because the driver commits
+each statement. This repository builds and tests only `redis_adbc`.
 
 ## DuckDB 2.0 build
 
@@ -135,12 +161,36 @@ required symbols as configured by its extension build tools.
 - SQL inside the function runs in the Redis driver and may use Search pushdown.
   DuckDB applies surrounding filters, projections, joins and aggregates locally.
   Put predicates in the remote SQL when remote execution matters.
-- This is a read interface, with no ATTACH catalogs, writes, ingestion API,
-  bound query parameters, or transaction support. For those integration APIs,
-  see the existing [adbc_scanner workflow](https://github.com/redis/redis-adbc-driver/blob/main/docs/duckdb.md).
+- `redis_adbc` reads only: there are no ATTACH catalogs, writes, ingestion or
+  transactions. For catalogs and writes, use `adbc_scanner`; see
+  [redis_adbc or adbc_scanner](#redis_adbc-or-adbc_scanner).
 - `rediss://` uses the driver's TLS verification. Credentials in URI literals
   can appear in DuckDB query history/profiling. Use client parameters and Redis
   ACLs appropriate to the data. `enable_external_access=false` rejects scans.
+
+## Bound parameters
+
+`params := row(...)` binds one value to each of the query's `$1`, `$2`, … or
+`?` placeholders, in order:
+
+```sql
+SELECT * FROM redis_adbc_scan(
+    'redis://localhost:6379/0',
+    'SELECT id, country FROM public.orders WHERE id > $1 AND country = $2',
+    params := row(100, 'US')
+);
+```
+
+- The values reach the driver as one Arrow row, not as SQL text, so a quote in
+  a value is data, not SQL.
+- A placeholder takes its value's type. Schema discovery binds the same row,
+  so `DESCRIBE` and the scan agree.
+- `params` takes `row(...)` or a struct. A bare value or a list is refused, and
+  `NULL`, the default, binds nothing. A placeholder left without a value fails
+  with the driver's error.
+- DuckDB's own prepared parameters can fill the row, and each `EXECUTE` binds
+  its values:
+  `PREPARE q AS SELECT * FROM redis_adbc_scan('redis://localhost:6379/0', 'SELECT * FROM public.orders WHERE id = $1', params := row(?)); EXECUTE q(42);`
 
 ## Table modes
 
@@ -306,7 +356,9 @@ read exactly. Then it checks 7 live-table and 6 unmanaged-table scenarios, the
 latter including an unmanaged foreign index, and 6 foreign-index discovery
 scenarios: a scan registers only the index it names, never an index shaped like
 the driver's Flex probe, and a managed copy of another index fails only the
-scans that name it. The
+scans that name it. Last come 10 bound-parameter scenarios: `$1` and `?`
+placeholders, values that contain quotes, the types schema discovery reports,
+NULL, DuckDB `PREPARE`, and refusals. The
 managed, live and unmanaged sets check physical column types and every value in
 10,003 rows. The live and unmanaged checks write application HASHes
 with redis-py, which trusts `SSL_CERT_FILE` (set by `software-setup.sh`), and
@@ -368,7 +420,9 @@ adjacent SHA-256 checksum.
 
 `INSTALL redis_adbc FROM community` is built separately by the DuckDB community
 registry from the commit its entry names, so each release also needs a registry
-pull request; see [Community registry](#community-registry). The upstream Query.Farm `adbc_scanner` integration remains in the driver repo.
+pull request; see [Community registry](#community-registry). The `adbc_scanner`
+guide and its tests stay in the driver repository; see
+[redis_adbc or adbc_scanner](#redis_adbc-or-adbc_scanner).
 
 Upstream extraction and migration review: [redis-adbc-driver #489](https://github.com/redis/redis-adbc-driver/pull/489).
 

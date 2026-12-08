@@ -162,6 +162,37 @@ SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'S
 ----
 connection refused
 
+# Bound parameters are a keyword-only row, one value per placeholder; NULL binds none.
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT $1', params := 42);
+----
+params must be a row of values
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT $1', params := [1, 2]);
+----
+params must be a row of values
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'DELETE FROM t WHERE id = $1', params := row(1));
+----
+exactly one SELECT
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT $1, $2', params := row(1, 'a'));
+----
+connection refused
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT $1', params := {'a': 1});
+----
+connection refused
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', params := NULL);
+----
+connection refused
+
 statement ok
 SET enable_external_access=false;
 
@@ -177,5 +208,10 @@ enable_external_access
 
 statement error
 SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT 1', live_tables := true, foreign_indexes := 'unmanaged');
+----
+enable_external_access
+
+statement error
+SELECT * FROM redis_adbc_scan('redis://127.0.0.1:1/0', 'SELECT $1', params := row(1));
 ----
 enable_external_access

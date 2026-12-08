@@ -4,9 +4,11 @@
 
 #include "redis_adbc_extension.hpp"
 #include "adbc.h"
+#include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/arrow.hpp"
+#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
@@ -155,10 +157,19 @@ struct RedisSession {
   }
 };
 
+// Values for the query's $1, $2, … and ? placeholders, in order, which the
+// driver receives as one Arrow row.
+struct RedisParams {
+  bool bound = false;
+  vector<LogicalType> types;
+  vector<Value> values;
+};
+
 struct RedisBindData : TableFunctionData {
   string uri;
   string query;
   RedisOptions options;
+  RedisParams params;
   vector<LogicalType> types;
   vector<string> names;
 };
@@ -237,6 +248,62 @@ RedisOptions BindOptions(TableFunctionBindInput &input) {
   return options;
 }
 
+// Reads params := row(v1, v2, ...): one value per placeholder, in order. Its
+// default, NULL, binds none.
+RedisParams BindParams(TableFunctionBindInput &input) {
+  RedisParams params;
+  auto entry = input.named_parameters.find("params");
+  if (entry == input.named_parameters.end() || entry->second.IsNull()) {
+    return params;
+  }
+  auto value = &entry->second;
+  if (!StructType::IsStruct(value->type())) {
+    throw InvalidInputException("redis_adbc_scan params must be a row of values, one per placeholder, for "
+                                "example params := row(100, 'US'), not %s",
+                                value->type().ToString());
+  }
+  auto &children = StructValue::GetChildren(*value);
+  if (children.empty()) {
+    throw InvalidInputException("redis_adbc_scan params must hold at least one value");
+  }
+  params.bound = true;
+  for (auto &child : children) {
+    params.types.push_back(child.type());
+    params.values.push_back(child);
+  }
+  return params;
+}
+
+// Binds the parameters to a statement as a one-row Arrow batch named $1, $2, …;
+// the driver matches them by position.
+void BindStatementParams(ClientContext &context, RedisSession &session, const RedisParams &params,
+                         const RedisOptions &options) {
+  if (!params.bound) {
+    return;
+  }
+  vector<string> names;
+  for (idx_t i = 0; i < params.types.size(); i++) {
+    names.push_back("$" + to_string(i + 1));
+  }
+  DataChunk row;
+  row.Initialize(Allocator::Get(context), params.types, 1);
+  row.SetChildCardinality(1);
+  for (idx_t i = 0; i < params.values.size(); i++) {
+    row.data[i].SetValue(0, params.values[i]);
+  }
+  auto properties = context.GetClientProperties();
+  ArrowSchemaWrapper schema;
+  ArrowArrayWrapper values;
+  ArrowConverter::ToArrowSchema(&schema.arrow_schema, params.types, names, properties);
+  ArrowConverter::ToArrowArray(row, &values.arrow_array, properties,
+                               ArrowTypeExtensionData::GetExtensionTypes(context, params.types));
+  // The driver takes the array, and releases the schema once imported, even
+  // when it refuses them; the wrappers release whatever it leaves.
+  RedisError error(options);
+  error.Check(session.driver.StatementBind(&session.statement, &values.arrow_array, &schema.arrow_schema,
+                                           &error.value));
+}
+
 // Reads an Arrow decimal format, "d:precision,scale[,bitwidth]". Anything else
 // returns false and is left to DuckDB's own import to report.
 bool ParseArrowDecimal(const string &format, uint64_t &width, uint64_t &scale, uint64_t &bitwidth) {
@@ -296,6 +363,7 @@ unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInpu
   }
   auto result = make_uniq<RedisBindData>();
   result->options = BindOptions(input);
+  result->params = BindParams(input);
   result->uri = input.inputs[0].GetValue<string>();
   result->query = input.inputs[1].GetValue<string>();
   if (result->uri.compare(0, 8, "redis://") != 0 && result->uri.compare(0, 9, "rediss://") != 0) {
@@ -305,6 +373,9 @@ unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInpu
   error.Check(RedisDuckDBValidateReadQuery(result->query.c_str(), &error.value));
   RedisSession session;
   session.Open(result->uri, result->query, result->options);
+  // The driver types a placeholder from its bound value, so the schema it
+  // describes is the one execution with the same values returns.
+  BindStatementParams(context, session, result->params, result->options);
   ArrowSchemaWrapper schema;
   error.Check(session.driver.StatementExecuteSchema(&session.statement, &schema.arrow_schema, &error.value));
   CheckDecimals(schema.arrow_schema);
@@ -325,6 +396,7 @@ unique_ptr<GlobalTableFunctionState> RedisInit(ClientContext &context, TableFunc
   auto &bind = input.bind_data->Cast<RedisBindData>();
   auto result = make_uniq<RedisScanState>();
   result->session.Open(bind.uri, bind.query, bind.options);
+  BindStatementParams(context, result->session, bind.params, bind.options);
   RedisError error(bind.options);
   int64_t affected = -1;
   error.Check(result->session.driver.StatementExecuteQuery(&result->session.statement,
@@ -392,11 +464,13 @@ void LoadRedis(ExtensionLoader &loader) {
   scan.GetSignature().AddKeywordOnly("live_tables", LogicalType::BOOLEAN, Value::BOOLEAN(false));
   scan.GetSignature().AddKeywordOnly("foreign_indexes", LogicalType::VARCHAR, Value("none"));
   scan.GetSignature().AddKeywordOnly("unconstrained_numeric", LogicalType::VARCHAR, Value("NUMERIC(38,16)"));
+  scan.GetSignature().AddKeywordOnly("params", LogicalType::ANY, Value());
 #else
   scan.named_parameters["flex"] = LogicalType::BOOLEAN;
   scan.named_parameters["live_tables"] = LogicalType::BOOLEAN;
   scan.named_parameters["foreign_indexes"] = LogicalType::VARCHAR;
   scan.named_parameters["unconstrained_numeric"] = LogicalType::VARCHAR;
+  scan.named_parameters["params"] = LogicalType::ANY;
 #endif
   scan.projection_pushdown = false;
   scan.filter_pushdown = false;
