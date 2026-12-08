@@ -1,0 +1,169 @@
+name: Registry build
+
+# INSTALL redis_adbc FROM community installs the DuckDB community registry's
+# build, not this repository's. The registry builds the commit its entry names
+# with extension-ci-tools' distribution workflow, which links DuckDB's prebuilt
+# libraries when it can download them. Its Linux builds once built and deployed
+# but failed to load, while this repository's builds of the same commit loaded
+# (#26). This workflow runs that distribution workflow with the registry's
+# inputs for this extension (see registry/), then loads each binary into the
+# official DuckDB 2.0.1 CLI and Python package, as INSTALL ... FROM community
+# users would, and calls into the embedded driver.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/registry-build.yml
+      - .gitmodules
+      - CMakeLists.txt
+      - Makefile
+      - duckdb-extension/**
+      - driver
+      - duckdb
+      - extension-ci-tools
+      - extension_config.cmake
+      - registry/**
+      - vcpkg.json
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/registry-build.yml
+      - .gitmodules
+      - CMakeLists.txt
+      - Makefile
+      - duckdb-extension/**
+      - driver
+      - duckdb
+      - extension-ci-tools
+      - extension_config.cmake
+      - registry/**
+      - vcpkg.json
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: registry-build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The registry's build.yml passes these inputs for a push to its main branch:
+  # its DuckDB and extension-ci-tools pins, and the excluded platforms from the
+  # entry (registry/description.yml mirrors it). Its builds skip the tests, so
+  # these do too; the load job below replaces them. The registry builds the
+  # commit its entry names; this builds the commit under test.
+  build:
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      extension_name: redis_adbc
+      duckdb_version: v2.0.1
+      duckdb_commit: 8d78114e90a53823803660bf821f6073ac87da8c
+      ci_tools_version: v2.0-cyanoptera
+      exclude_archs: windows_amd64;windows_amd64_mingw;windows_amd64_rtools;windows_arm64;wasm_mvp;wasm_eh;wasm_threads;linux_amd64_musl;linux_arm64_musl
+      vcpkg_commit: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+      reduced_ci_mode: auto
+      skip_tests: true
+      # Its large compiler caches would evict the other workflows' caches.
+      save_cache: false
+
+  load:
+    name: Load (${{ matrix.platform }})
+    needs: build
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      # For pull requests, reduced_ci_mode auto builds only linux_amd64, so load
+      # only that binary there. Pushes and manual runs build and load all three.
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"ubuntu-24.04","platform":"linux_amd64","cli":"linux-amd64"}]' || '[{"runner":"ubuntu-24.04","platform":"linux_amd64","cli":"linux-amd64"},{"runner":"ubuntu-24.04-arm","platform":"linux_arm64","cli":"linux-arm64"},{"runner":"macos-15","platform":"osx_arm64","cli":"osx-arm64"}]') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: redis_adbc-*-extension-${{ matrix.platform }}
+          path: registry-build
+          merge-multiple: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the official DuckDB 2.0.1 CLI and Python package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: duckdb-cli-${{ matrix.cli }}.tar.gz
+        run: |
+          set -euo pipefail
+          gh release download v2.0.1 --repo duckdb/duckdb --pattern "$ASSET" --dir "$RUNNER_TEMP/duckdb-cli"
+          tar -xzf "$RUNNER_TEMP/duckdb-cli/$ASSET" -C "$RUNNER_TEMP/duckdb-cli"
+          cli=$(find "$RUNNER_TEMP/duckdb-cli" -type f -name duckdb | head -n 1)
+          [ -n "$cli" ] || { echo "no duckdb executable in $ASSET" >&2; exit 1; }
+          chmod +x "$cli"
+          echo "DUCKDB_CLI=$cli" >> "$GITHUB_ENV"
+          python -m pip install duckdb==2.0.1
+      - name: Load the registry-style build
+        env:
+          VERSION_QUERY: SELECT extension_version FROM duckdb_extensions() WHERE extension_name = 'redis_adbc' AND loaded
+          FUNCTION_QUERY: SELECT count(*) FROM duckdb_functions() WHERE function_name = 'redis_adbc_scan'
+          # Answered by the embedded Go driver: its query validator, and a dial
+          # that nothing listens to. Neither needs Redis.
+          VALIDATE_QUERY: "SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0', 'CREATE TABLE forbidden (id integer)')"
+          CONNECT_QUERY: "SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1')"
+        run: |
+          set -euo pipefail
+          extension=$(find "$PWD/registry-build" -type f -name redis_adbc.duckdb_extension)
+          count=$(grep -c . <<< "$extension" || true)
+          [ "$count" -eq 1 ] || { echo "expected one redis_adbc.duckdb_extension, found $count" >&2; exit 1; }
+          tls='no TLS segment'
+          if [ "$RUNNER_OS" = Linux ]; then
+            readelf -lW "$extension" | grep -E '^ +(Type|TLS) ' || true
+            size=$(readelf -lW "$extension" | awk '$1 == "TLS" { print $6 }')
+            if [ -n "$size" ]; then tls="$((size))-byte TLS block"; fi
+            ie=$(readelf -W --relocs "$extension" | grep -c -E 'R_X86_64_TPOFF(32|64)|R_AARCH64_TLS_TPREL' || true)
+            tls="$tls, $ie initial-exec TLS relocations"
+          fi
+
+          "$DUCKDB_CLI" -csv -noheader -c 'PRAGMA version'
+          # The CLI exits non-zero, with the loader's error, if LOAD fails.
+          out=$("$DUCKDB_CLI" -unsigned -csv -noheader -c "LOAD '$extension'; $VERSION_QUERY; $FUNCTION_QUERY;")
+          echo "$out"
+          version=$(sed -n 1p <<< "$out")
+          functions=$(sed -n 2p <<< "$out")
+          [[ "$version" == v* && "$functions" =~ ^[1-9][0-9]*$ ]] || { echo "the DuckDB CLI did not load redis_adbc" >&2; exit 1; }
+          expect_error() {
+            local output
+            if output=$("$DUCKDB_CLI" -unsigned -c "LOAD '$extension'; $1;" 2>&1); then
+              echo "expected an error from: $1" >&2
+              exit 1
+            fi
+            grep -qF "$2" <<< "$output" || { echo "$output" >&2; echo "expected an error containing \"$2\"" >&2; exit 1; }
+          }
+          expect_error "$VALIDATE_QUERY" 'exactly one SELECT'
+          expect_error "$CONNECT_QUERY" 'connection refused'
+
+          python=$(python - "$extension" <<'PY'
+          import os
+          import sys
+
+          import duckdb
+
+          con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+          con.load_extension(sys.argv[1])
+          (version,) = con.execute(os.environ["VERSION_QUERY"]).fetchone()
+          (functions,) = con.execute(os.environ["FUNCTION_QUERY"]).fetchone()
+          assert functions > 0, "redis_adbc_scan is not registered"
+          for query, expected in (
+              (os.environ["VALIDATE_QUERY"], "exactly one SELECT"),
+              (os.environ["CONNECT_QUERY"], "connection refused"),
+          ):
+              try:
+                  con.execute(query)
+              except duckdb.Error as error:
+                  assert expected in str(error), str(error)
+              else:
+                  raise AssertionError(f"expected an error from {query}")
+          print(f"duckdb {duckdb.__version__} loaded redis_adbc {version}")
+          PY
+          )
+          echo "$python"
+          echo "$PLATFORM: the registry-style build loads and runs its driver in the DuckDB 2.0.1 CLI (redis_adbc $version) and Python package ($python); $tls." >> "$GITHUB_STEP_SUMMARY"
