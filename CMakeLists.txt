@@ -53,3 +53,13 @@ foreach(target redis_adbc_extension redis_adbc_loadable_extension)
     target_link_libraries(${target} "-framework CoreFoundation" "-framework Security" resolv)
   endif()
 endforeach()
+# glibc loads the extension only while its TLS block fits the small static TLS
+# reserve left after startup (see duckdb-extension/check_static_tls.cmake).
+# Fail the build rather than ship a binary that can't be loaded.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_custom_command(
+    TARGET redis_adbc_loadable_extension POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" "-DEXTENSION=$<TARGET_FILE:redis_adbc_loadable_extension>"
+            -DLIMIT=512 -P "${CMAKE_CURRENT_SOURCE_DIR}/duckdb-extension/check_static_tls.cmake"
+    VERBATIM)
+endif()

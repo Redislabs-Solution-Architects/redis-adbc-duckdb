@@ -89,6 +89,12 @@ Linux builds use the system allocator. Combining jemalloc's large TLS block
 with Go's initial-exec TLS in the same loadable binary exceeds glibc's default
 static-TLS budget; `extension_config.cmake` disables jemalloc to allow normal
 extension loading without preloading libraries or changing loader settings.
+That setting reaches only a DuckDB built from source. DuckDB's prebuilt Linux
+libraries are built with jemalloc, and the community registry links them when
+it can download them, so on Linux the Makefile ignores them and builds DuckDB
+from source ([#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)).
+After linking, a Linux build fails if the extension's TLS block is larger than
+512 bytes; release builds have 80 bytes (amd64) and 88 bytes (arm64).
 
 For a quick build against an existing DuckDB checkout:
 
@@ -436,6 +442,17 @@ latest submitted entry. Each extension release needs a pull request there that
 sets `extension.version` and `repo.ref` to the release version and its tagged
 commit. The registry's own CI and review then decide when the new build is
 published.
+
+The registry builds with DuckDB's `_extension_distribution.yml` workflow, not
+this repository's CI, and a registry build that passes can still fail to load
+in a DuckDB release, as [#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)
+showed ([duckdb/extension-ci-tools#502](https://github.com/duckdb/extension-ci-tools/issues/502)).
+The `Registry build` workflow
+([registry-build.yml](.github/workflows/registry-build.yml)) runs the same
+distribution workflow with the registry's settings on pull requests and on
+`main`, then loads each Linux and macOS arm64 binary in the official DuckDB
+2.0.1 CLI and Python package. Run it on a release tag before submitting that
+release to the registry.
 
 The daily `Driver release` workflow tracks this step for the latest extension
 release, whether the workflow or a person published it. While the registry
