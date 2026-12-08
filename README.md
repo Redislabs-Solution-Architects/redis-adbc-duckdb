@@ -85,16 +85,21 @@ Use the matching DuckDB 2.0 engine built from the pinned `duckdb` submodule.
 The extension needs no ADBC driver manager, separate driver library, driver
 manifest, or `adbc_scanner` extension at runtime.
 
-Linux builds use the system allocator. Combining jemalloc's large TLS block
-with Go's initial-exec TLS in the same loadable binary exceeds glibc's default
-static-TLS budget; `extension_config.cmake` disables jemalloc to allow normal
-extension loading without preloading libraries or changing loader settings.
-That setting reaches only a DuckDB built from source. DuckDB's prebuilt Linux
-libraries are built with jemalloc, and the community registry links them when
-it can download them, so on Linux the Makefile ignores them and builds DuckDB
-from source ([#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)).
-After linking, a Linux build fails if the extension's TLS block is larger than
-512 bytes; release builds have 80 bytes (amd64) and 88 bytes (arm64).
+On Linux the loadable extension carries the driver as a separate Go shared
+library inside its own file. Go's runtime uses initial-exec TLS, so glibc must
+place the TLS block of the library containing it in a small static reserve.
+Linked into the extension, Go would bring the extension's whole block,
+jemalloc's 2.6 KiB from DuckDB included, and overflow that reserve
+([#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)).
+At `LOAD` the extension writes the driver library to an anonymous in-memory
+file (`memfd`) and loads it from there. If the system forbids executable
+memfds or doesn't mount `/proc`, it uses a private file in `$TMPDIR` (default
+`/tmp`) instead, removed once loaded, which then must allow executables. The
+in-memory copy keeps about 56 MB resident in each DuckDB process that loads the
+extension. macOS builds, and the static extension built into DuckDB itself,
+link the driver directly. Linux builds fail if the driver library's TLS block
+is over 512 bytes or the extension uses initial-exec TLS, so the extension
+links DuckDB's prebuilt libraries as well as a DuckDB built from source.
 
 For a quick build against an existing DuckDB checkout:
 
@@ -444,17 +449,17 @@ commit. The registry's own CI and review then decide when the new build is
 published.
 
 The registry builds with DuckDB's `_extension_distribution.yml` workflow, not
-this repository's CI, and a registry build that passes can still fail to load
-in a DuckDB release, as [#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)
-showed ([duckdb/extension-ci-tools#502](https://github.com/duckdb/extension-ci-tools/issues/502)).
-The `Registry build` workflow
+this repository's CI, and links DuckDB's prebuilt libraries when it can
+download them. A registry build that passes can still fail to load in a DuckDB
+release, as [#26](https://github.com/Redislabs-Solution-Architects/redis-adbc-duckdb/issues/26)
+showed. The `Registry build` workflow
 ([registry-build.yml](.github/workflows/registry-build.yml)) runs the same
 distribution workflow with the registry's settings on pull requests and on
 `main`, then loads each Linux and macOS arm64 binary in the official DuckDB
-2.0.1 CLI and Python package. Pull requests build and load `linux_amd64`
-only, because the distribution workflow reduces pull request builds to that
-platform. Run it on a release tag before submitting that release to the
-registry.
+2.0.1 CLI and Python package and calls into its embedded driver. Pull
+requests build and load `linux_amd64` only, because the distribution workflow
+reduces pull request builds to that platform. Run it on a release tag before
+submitting that release to the registry.
 
 The daily `Driver release` workflow tracks this step for the latest extension
 release, whether the workflow or a person published it. While the registry

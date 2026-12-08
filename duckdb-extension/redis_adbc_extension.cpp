@@ -4,6 +4,7 @@
 
 #include "redis_adbc_extension.hpp"
 #include "adbc.h"
+#include "redis_adbc_driver.hpp"
 #include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -16,13 +17,17 @@
 #include <algorithm>
 #include <regex>
 
-extern "C" {
-AdbcStatusCode AdbcDriverRedisInit(int version, void *driver, AdbcError *error);
-AdbcStatusCode RedisDuckDBValidateReadQuery(const char *query, AdbcError *error);
-}
-
 namespace duckdb {
 namespace {
+
+const redis_adbc::DriverFunctions &Driver() {
+  string error;
+  auto functions = redis_adbc::LoadDriver(error);
+  if (!functions) {
+    throw IOException("redis_adbc: %s", error);
+  }
+  return *functions;
+}
 
 #ifdef REDIS_ADBC_DUCKDB_V2
 using RedisColumnName = Identifier;
@@ -102,7 +107,7 @@ struct RedisSession {
 
   void Open(const string &uri, const string &query, const RedisOptions &options) {
     RedisError error(options);
-    error.Check(AdbcDriverRedisInit(ADBC_VERSION_1_1_0, &driver, &error.value));
+    error.Check(Driver().init(ADBC_VERSION_1_1_0, &driver, &error.value));
     error.Check(driver.DatabaseNew(&database, &error.value));
     database_created = true;
     error.Check(driver.DatabaseSetOption(&database, "uri", uri.c_str(), &error.value));
@@ -370,7 +375,7 @@ unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInpu
     throw InvalidInputException("redis_adbc_scan requires a redis:// or rediss:// URI");
   }
   RedisError error(result->options);
-  error.Check(RedisDuckDBValidateReadQuery(result->query.c_str(), &error.value));
+  error.Check(Driver().validate_read_query(result->query.c_str(), &error.value));
   RedisSession session;
   session.Open(result->uri, result->query, result->options);
   // The driver types a placeholder from its bound value, so the schema it
@@ -457,6 +462,9 @@ void RedisScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
 }
 
 void LoadRedis(ExtensionLoader &loader) {
+  // Load the driver now, so a system that can't run it fails LOAD instead of
+  // the first scan.
+  Driver();
   TableFunction scan("redis_adbc_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR},
                      RedisScan, RedisBind, RedisInit, RedisInitLocal);
 #ifdef REDIS_ADBC_DUCKDB_V2
