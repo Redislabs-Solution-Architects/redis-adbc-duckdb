@@ -16,8 +16,8 @@ Query.Farm's `adbc_scanner`, a separate extension that can also reach Redis
 through this driver; see [redis_adbc or adbc_scanner](#redis_adbc-or-adbc_scanner).
 
 Extension versions match the embedded driver release: `v0.0.34` embeds Redis
-ADBC driver `v0.0.34`, and `v0.0.34-1`, an extension-only release, embeds the
-same driver. There are three ways to install it:
+ADBC driver `v0.0.34`, and the extension-only releases `v0.0.34-1` and
+`v0.0.34-2` embed the same driver. There are three ways to install it:
 
 - **Community registry.** `INSTALL redis_adbc FROM community; LOAD redis_adbc;`
   installs the registry's DuckDB 2.0.1 build of the commit its entry names, where
@@ -188,6 +188,7 @@ SELECT * FROM redis_adbc_scan(
 - `params` takes `row(...)` or a struct. A bare value or a list is refused, and
   `NULL`, the default, binds nothing. A placeholder left without a value fails
   with the driver's error.
+- Extensions before v0.0.34-2 don't accept `params`.
 - DuckDB's own prepared parameters can fill the row, and each `EXECUTE` binds
   its values:
   `PREPARE q AS SELECT * FROM redis_adbc_scan('redis://localhost:6379/0', 'SELECT * FROM public.orders WHERE id = $1', params := row(?)); EXECUTE q(42);`
