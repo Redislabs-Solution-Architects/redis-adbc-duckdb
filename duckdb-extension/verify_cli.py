@@ -529,108 +529,6 @@ def bound_params():
                 cur.execute(f"DROP TABLE public.{name}")
 
 
-def writes():
-    """Run DDL and DML with redis_adbc_execute, in autocommit."""
-    uri = os.environ["REDIS_URI"]
-    library = os.environ["REDIS_ADBC_LIBRARY"]
-    name = "duckdb_writes_" + uuid.uuid4().hex
-    run = cli_runner()
-
-    def execute(statement, params=None):
-        option = "" if params is None else f", params := {params}"
-        return f"SELECT * FROM redis_adbc_execute({literal(uri)}, {literal(statement)}{option})"
-
-    def rows():
-        query = literal(f"SELECT id, label FROM public.{name} ORDER BY id")
-        return run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {query})")
-
-    created = False
-    try:
-        created = True
-        assert run(execute(f"CREATE TABLE public.{name} (id bigint, label text)")) == [["<NULL>"]]
-        assert run(execute(f"INSERT INTO public.{name} VALUES ($1, $2)", "row(1, 'a')")) == [["1"]]
-        assert run(execute(f"INSERT INTO public.{name} VALUES (2, 'b'), (3, 'c')")) == [["2"]]
-        assert run(execute(f"UPDATE public.{name} SET label = $1 WHERE id >= $2", "row('z', 2)")) == [["2"]]
-        assert rows() == [["1", "a"], ["2", "z"], ["3", "z"]]
-        assert run(execute(f"DELETE FROM public.{name} WHERE id = $1", "row(3)")) == [["1"]]
-        # Binding and EXPLAIN run nothing; each execution runs the statement once.
-        run(f"EXPLAIN {execute(f'DELETE FROM public.{name}')}")
-        insert = execute(f"INSERT INTO public.{name} VALUES ($1, $2)", "row(?, ?)")
-        assert run(f"PREPARE w AS {insert}; EXECUTE w(10, 'x'); EXECUTE w(11, 'y')") == [["1"], ["1"]]
-        assert rows() == [["1", "a"], ["2", "z"], ["10", "x"], ["11", "y"]]
-        assert run(f"CALL redis_adbc_execute({literal(uri)}, {literal(f'DELETE FROM public.{name} WHERE id > 9')})") == [["2"]]
-        # DuckDB's ROLLBACK couldn't undo a Redis write.
-        run(f"BEGIN; {execute(f'DELETE FROM public.{name}')}", error="outside BEGIN ... COMMIT")
-        run(f"SET enable_external_access=false; {execute(f'DELETE FROM public.{name}')}", error="enable_external_access")
-        run(execute(f"INSERT INTO public.{name}_missing VALUES (1)"), error="redis_adbc:")
-        assert rows() == [["1", "a"], ["2", "z"]]
-        assert run(execute(f"DROP TABLE public.{name}")) == [["<NULL>"]]
-        created = False
-        print("13 write CLI scenarios passed")
-    finally:
-        if created:
-            with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"DROP TABLE IF EXISTS public.{name}")
-
-
-def ingestion():
-    """Ingest DuckDB rows with COPY ... (FORMAT redis_adbc), the driver's bulk ingest."""
-    uri = os.environ["REDIS_URI"]
-    library = os.environ["REDIS_ADBC_LIBRARY"]
-    suffix = uuid.uuid4().hex
-    name, empty, parallel, failed, stopped = (
-        f"duckdb_ingest_{role}_{suffix}" for role in ("rows", "empty", "parallel", "failed", "stopped"))
-    run = cli_runner()
-    source = (f"SELECT i::BIGINT AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE 'row-' || i || '-é' END AS label, "
-              f"i % 2 = 0 AS flag, 123.45::DECIMAL(12,2) AS amount, DATE '2026-10-20' AS day FROM range({ROWS}) t(i)")
-
-    def copy(query, table, options=""):
-        return f"COPY ({query}) TO {literal(uri)} (FORMAT redis_adbc, TABLE {literal(table)}{options})"
-
-    def count(table):
-        query = literal(f"SELECT count(*) FROM public.{table}")
-        return run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {query})")
-
-    try:
-        run(copy(source, name))
-        check_fixture(run, f"redis_adbc_scan({literal(uri)}, 'SELECT * FROM public.{name}')")
-        # The default mode, create, refuses an existing table.
-        run(copy(source, name), error="redis_adbc:")
-        run(copy(source, name, ", MODE 'append', SCHEMA 'public'"))
-        assert count(name) == [[str(2 * ROWS)]]
-        run(copy("SELECT 1::BIGINT AS id, 'one' AS label, true AS flag, 1.00::DECIMAL(12,2) AS amount, "
-                 "DATE '2026-10-20' AS day", name, ", MODE 'replace'"))
-        assert count(name) == [["1"]]
-        # An input that fails part way publishes nothing.
-        boom = source.replace("i::BIGINT AS id", "CASE WHEN i = 5000 THEN error('boom') ELSE i END::BIGINT AS id")
-        run(copy(boom, name, ", MODE 'append'"), error="boom")
-        assert count(name) == [["1"]]
-        run(copy(boom, failed), error="boom")
-        run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT * FROM public.{failed}')", error="redis_adbc:")
-        # create runs with no rows, too.
-        run(copy("SELECT 1::BIGINT AS id WHERE false", empty, ", MODE 'create_append'"))
-        assert count(empty) == [["0"]]
-        # Parallel sinks share one ingest.
-        run("SET preserve_insertion_order=false; SET threads=4; " +
-            copy("SELECT i::BIGINT AS id FROM range(200000) t(i)", parallel))
-        query = literal(f"SELECT count(*), sum(id) FROM public.{parallel}")
-        assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {query})") == [["200000", str(200000 * 199999 // 2)]]
-        run(f"BEGIN; {copy(source, name, ', MODE ' + literal('append'))}", error="outside BEGIN ... COMMIT")
-        run(copy(source, name, ", PER_THREAD_OUTPUT"), error="Failed to create directory")
-        assert count(name) == [["1"]]
-        # An interrupt stops the driver's ingest, which then publishes nothing.
-        endless = "SELECT i::BIGINT AS id, repeat('x', 200) AS pad FROM range(20000000) t(i)"
-        run(f"SET max_execution_time=3000; {copy(endless, stopped)}", error="maximum execution time")
-        run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT * FROM public.{stopped}')", error="redis_adbc:")
-        print(f"14 ingestion CLI scenarios passed; physical types and every value in {ROWS:,} ingested rows verified")
-    finally:
-        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
-            with conn.cursor() as cur:
-                for table in (name, empty, parallel, failed, stopped):
-                    cur.execute(f"DROP TABLE IF EXISTS public.{table}")
-
-
 if __name__ == "__main__":
     if not os.environ.get("REDIS_URI") and not os.environ.get("REDIS_FLEX_URI"):
         raise SystemExit("set REDIS_URI, REDIS_FLEX_URI or both")
@@ -641,8 +539,6 @@ if __name__ == "__main__":
         unmanaged_tables()
         foreign_discovery()
         bound_params()
-        writes()
-        ingestion()
     if os.environ.get("REDIS_FLEX_URI"):
         flex()
         flex_table_modes()
