@@ -72,17 +72,10 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
+      # For pull requests, reduced_ci_mode auto builds only linux_amd64, so load
+      # only that binary there. Pushes and manual runs build and load all three.
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux_amd64
-            cli: linux-amd64
-          - runner: ubuntu-24.04-arm
-            platform: linux_arm64
-            cli: linux-arm64
-          - runner: macos-15
-            platform: osx_arm64
-            cli: osx-arm64
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"ubuntu-24.04","platform":"linux_amd64","cli":"linux-amd64"}]' || '[{"runner":"ubuntu-24.04","platform":"linux_amd64","cli":"linux-amd64"},{"runner":"ubuntu-24.04-arm","platform":"linux_arm64","cli":"linux-arm64"},{"runner":"macos-15","platform":"osx_arm64","cli":"osx-arm64"}]') }}
     runs-on: ${{ matrix.runner }}
     env:
       PLATFORM: ${{ matrix.platform }}

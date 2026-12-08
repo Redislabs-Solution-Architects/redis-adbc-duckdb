@@ -451,8 +451,10 @@ The `Registry build` workflow
 ([registry-build.yml](.github/workflows/registry-build.yml)) runs the same
 distribution workflow with the registry's settings on pull requests and on
 `main`, then loads each Linux and macOS arm64 binary in the official DuckDB
-2.0.1 CLI and Python package. Run it on a release tag before submitting that
-release to the registry.
+2.0.1 CLI and Python package. Pull requests build and load `linux_amd64`
+only, because the distribution workflow reduces pull request builds to that
+platform. Run it on a release tag before submitting that release to the
+registry.
 
 The daily `Driver release` workflow tracks this step for the latest extension
 release, whether the workflow or a person published it. While the registry
