@@ -1,7 +1,7 @@
 # redis_adbc for DuckDB
 
 `redis_adbc` embeds the Redis ADBC driver and Go runtime in one native DuckDB
-extension. It provides a streaming table function:
+extension. It reads Redis SQL results with a streaming table function:
 
 ```sql
 SELECT * FROM redis_adbc_scan(
@@ -9,6 +9,10 @@ SELECT * FROM redis_adbc_scan(
     'SELECT id, country FROM public.orders WHERE id > 100'
 );
 ```
+
+It also binds query parameters, runs DDL and DML with `redis_adbc_execute`,
+and ingests DuckDB rows with `COPY ... (FORMAT redis_adbc)`; see
+[Bound parameters, writes and ingestion](#bound-parameters-writes-and-ingestion).
 
 Extension versions match the embedded driver release: `v0.0.34` embeds Redis
 ADBC driver `v0.0.34`, and `v0.0.34-1`, an extension-only release, embeds the
@@ -90,9 +94,10 @@ required symbols as configured by its extension build tools.
   user without `+function|load` needs a trusted setup user to run the driver's
   `doctor` with the embedded driver's version before scanning; see the driver's
   [setup](https://github.com/redis/redis-adbc-driver/blob/v0.0.34/docs/setup.md).
-- The query must be exactly one SELECT. SELECT CTEs and set operations work;
-  DDL, DML, transaction commands, and scripts are rejected before connecting.
-  The Redis driver's parser and supported SQL determine accepted syntax.
+- A `redis_adbc_scan` query must be exactly one SELECT. SELECT CTEs and set
+  operations work; DDL, DML, transaction commands, and scripts are rejected
+  before connecting. The Redis driver's parser and supported SQL determine
+  accepted syntax.
 - Schema discovery connects to Redis and describes the query without executing
   it. Execution opens a fresh connection and checks that the result schema
   still matches. A prepared statement can execute repeatedly. There is no
@@ -135,12 +140,85 @@ required symbols as configured by its extension build tools.
 - SQL inside the function runs in the Redis driver and may use Search pushdown.
   DuckDB applies surrounding filters, projections, joins and aggregates locally.
   Put predicates in the remote SQL when remote execution matters.
-- This is a read interface, with no ATTACH catalogs, writes, ingestion API,
-  bound query parameters, or transaction support. For those integration APIs,
-  see the existing [adbc_scanner workflow](https://github.com/redis/redis-adbc-driver/blob/main/docs/duckdb.md).
+- There are no ATTACH catalogs or multi-statement transactions. Writes run in
+  the driver's autocommit mode and are refused inside `BEGIN ... COMMIT`,
+  because DuckDB's `ROLLBACK` could not undo them. For `ATTACH` and
+  `INSERT INTO` a Redis table, see the
+  [adbc_scanner workflow](https://github.com/redis/redis-adbc-driver/blob/main/docs/duckdb.md).
 - `rediss://` uses the driver's TLS verification. Credentials in URI literals
   can appear in DuckDB query history/profiling. Use client parameters and Redis
-  ACLs appropriate to the data. `enable_external_access=false` rejects scans.
+  ACLs appropriate to the data: writes need a user that may write.
+  `enable_external_access=false` rejects scans, writes and `COPY`.
+
+## Bound parameters, writes and ingestion
+
+`params := row(...)` binds one value to each of the query's `$1`, `$2`, … or
+`?` placeholders, in order:
+
+```sql
+SELECT * FROM redis_adbc_scan(
+    'rediss://user:password@localhost:12000/0',
+    'SELECT id, country FROM public.orders WHERE id > $1 AND country = $2',
+    params := row(100, 'US')
+);
+```
+
+- The values reach the driver as one Arrow row, not as SQL text, so a quote
+  in a value is data. A placeholder takes its value's type; schema discovery
+  binds the same row, so `DESCRIBE` and execution agree.
+- `params` takes a row, `row(...)` or a struct; a bare value or a list is
+  refused, and `NULL`, the default, binds nothing. A placeholder left without
+  a value fails with the driver's error.
+- DuckDB's prepared parameters can fill the row:
+  `PREPARE q AS SELECT * FROM redis_adbc_scan('...', 'SELECT ... WHERE id = $1', params := row(?)); EXECUTE q(42);`
+
+`redis_adbc_execute(uri, sql)` runs one statement the driver accepts, such as
+DDL, `INSERT`, `UPDATE` or `DELETE`, and returns one row, `rows_affected`. It
+is `NULL` when the driver can't count rows, as for DDL:
+
+```sql
+CALL redis_adbc_execute('rediss://user:password@localhost:12000/0',
+    'CREATE TABLE public.orders (id bigint, country text)');
+SELECT * FROM redis_adbc_execute('rediss://user:password@localhost:12000/0',
+    'UPDATE public.orders SET country = $1 WHERE id = $2',
+    params := row('CA', 7));
+```
+
+- It takes `params`, `flex`, `live_tables` and `foreign_indexes` like the scan.
+  DML on live and unmanaged tables writes the application's HASHes directly;
+  see [Table modes](#table-modes).
+- The statement runs each time DuckDB executes the call, for example on each
+  `EXECUTE` of a prepared statement; binding, `PREPARE` and `EXPLAIN` run
+  nothing. Call it on its own, with `CALL` or `SELECT * FROM`: inside a larger
+  query, DuckDB decides whether and how often to run a table function.
+- Interrupting the DuckDB query cancels the driver's statement, which stops
+  without replaying anything; writes it had already sent may have applied.
+
+`COPY` with `FORMAT redis_adbc` ingests a DuckDB query or table through the
+driver's ADBC bulk ingestion. The target is the Redis URI:
+
+```sql
+COPY (SELECT id, country FROM local_orders)
+TO 'rediss://user:password@localhost:12000/0'
+(FORMAT redis_adbc, TABLE 'orders', MODE 'append');
+```
+
+- Options: `TABLE` (required), `SCHEMA` (default: the driver's default
+  schema), `MODE` and, as for the scan, `FLEX` and `LIVE_TABLES`. `MODE` is
+  `'create'` (the ADBC default, which fails if the table exists), `'append'`,
+  `'replace'` or `'create_append'`. `FORMAT redis_adbc` is required: without
+  it, DuckDB writes a file.
+- Rows stream to the driver as Arrow batches while `COPY` produces them, with
+  at most a few batches queued. With `preserve_insertion_order=false`, DuckDB's
+  threads feed the one ingest in parallel.
+- `COPY` succeeds only once the driver's ingest has, and returns the rows it
+  sent. The driver stages an ingest into a managed table, so a `COPY` that
+  fails or is interrupted part way leaves the table as it was, and a failed
+  `'create'` leaves no table. Live and unmanaged tables are written per row, so
+  a failure there can leave some rows written.
+- DuckDB's file options, such as `PARTITION_BY`, `PER_THREAD_OUTPUT`,
+  `FILE_SIZE_BYTES` and `USE_TMP_FILE`, are not supported. Column types are
+  those of DuckDB's Arrow export that the driver's ingestion accepts.
 
 ## Table modes
 
@@ -306,9 +384,12 @@ read exactly. Then it checks 7 live-table and 6 unmanaged-table scenarios, the
 latter including an unmanaged foreign index, and 6 foreign-index discovery
 scenarios: a scan registers only the index it names, never an index shaped like
 the driver's Flex probe, and a managed copy of another index fails only the
-scans that name it. The
-managed, live and unmanaged sets check physical column types and every value in
-10,003 rows. The live and unmanaged checks write application HASHes
+scans that name it. Last come 10 bound-parameter scenarios, 13 write
+scenarios through `redis_adbc_execute` and 14 ingestion scenarios through
+`COPY`. The managed, live, unmanaged and ingestion sets check physical column
+types and every value in 10,003 rows; the ingestion set also covers each
+`MODE`, a parallel 200,000-row `COPY`, and a `COPY` that fails or is
+interrupted part way. The live and unmanaged checks write application HASHes
 with redis-py, which trusts `SSL_CERT_FILE` (set by `software-setup.sh`), and
 afterwards remove their HASHes, indexes and registrations. CI runs it on Linux
 amd64/arm64 and builds/tests the extension offline on macOS arm64. After the

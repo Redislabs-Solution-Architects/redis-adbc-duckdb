@@ -4,15 +4,26 @@
 
 #include "redis_adbc_extension.hpp"
 #include "adbc.h"
+#include "duckdb/common/arrow/arrow_converter.hpp"
 #include "duckdb/common/arrow/arrow_wrapper.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/copy_function.hpp"
 #include "duckdb/function/table/arrow.hpp"
+#include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <regex>
+#include <thread>
 
 extern "C" {
 AdbcStatusCode AdbcDriverRedisInit(int version, void *driver, AdbcError *error);
@@ -28,9 +39,16 @@ using RedisColumnName = Identifier;
 using RedisColumnName = string;
 #endif
 
+// How long a thread waiting on the driver sleeps between checks for a DuckDB
+// interrupt.
+constexpr auto REDIS_INTERRUPT_POLL = std::chrono::milliseconds(100);
+
 // Driver modes a scan selects. Each is a database option, so schema discovery
 // and execution both set it. Managed tables, the default, need none.
 struct RedisOptions {
+  // The SQL that sets these options, named in error hints: a table function's
+  // name, or COPY for the redis_adbc copy format.
+  string caller = "redis_adbc_scan";
   // adbc.redis.flex=true: the driver's Redis Software Flex mode, without the
   // detection the driver's default (auto) runs on each new database handle.
   bool flex = false;
@@ -42,11 +60,44 @@ struct RedisOptions {
   bool unmanaged_foreign_indexes = false;
   // adbc.redis.unconstrained_numeric: the NUMERIC(p,s) that value-dependent
   // NUMERIC result columns get, so the driver describes them at bind and they
-  // stream. Empty keeps the driver's refusal to describe them.
+  // stream. Empty keeps the driver's refusal to describe them. Only scans,
+  // which read result columns, set it.
   string unconstrained_numeric = "NUMERIC(38,16)";
   uint64_t unconstrained_precision = 38;
   uint64_t unconstrained_scale = 16;
 };
+
+// Appends to a driver error the redis_adbc option that it names by its
+// driver key or schema.
+string DescribeDriverError(string message, const RedisOptions &options) {
+  auto copy = options.caller == "COPY";
+  auto hint = [&](const char *named, const char *copy_option) {
+    return copy ? string(" (add ") + copy_option + " to the COPY options)"
+                : string(" (pass ") + named + " to " + options.caller + ")";
+  };
+  // The driver names its own options and schemas; DuckDB callers select
+  // them with redis_adbc's named parameters and COPY options.
+  if (message.find("adbc.redis.flex=true") != string::npos) {
+    message += hint("flex := true", "FLEX true");
+  } else if (!options.live_tables && message.find("table \"redis_live\".") != string::npos) {
+    message += hint("live_tables := true", "LIVE_TABLES true");
+  } else if (!copy && !options.unmanaged_foreign_indexes &&
+             message.find("table \"redis_foreign\".") != string::npos) {
+    message += hint("foreign_indexes := 'unmanaged'", "");
+  } else if (message.find("ExecuteSchema can't describe result column") != string::npos) {
+    // The scan binds from ExecuteSchema, so reading the executed result's
+    // schema, which the driver suggests, doesn't apply here.
+    message += " (redis_adbc_scan needs the schema before it executes: cast the column in the Redis query, "
+               "or pass unconstrained_numeric := 'NUMERIC(p,s)')";
+  } else if (!options.unconstrained_numeric.empty() && message.find("numeric field overflow") != string::npos &&
+             message.find("precision " + to_string(options.unconstrained_precision) + ", scale " +
+                          to_string(options.unconstrained_scale)) != string::npos) {
+    message += " (redis_adbc_scan reads value-dependent NUMERIC results as unconstrained_numeric := '" +
+               options.unconstrained_numeric +
+               "': pass a type with more integer digits, or cast the column in the Redis query)";
+  }
+  return message;
+}
 
 struct RedisError {
   AdbcError value = {};
@@ -62,27 +113,7 @@ struct RedisError {
   void Check(AdbcStatusCode status) {
     if (status != ADBC_STATUS_OK) {
       string message = value.message ? value.message : "ADBC operation failed";
-      // The driver names its own options and schemas; DuckDB callers select
-      // them with redis_adbc_scan's named parameters.
-      if (message.find("adbc.redis.flex=true") != string::npos) {
-        message += " (pass flex := true to redis_adbc_scan)";
-      } else if (!options.live_tables && message.find("table \"redis_live\".") != string::npos) {
-        message += " (pass live_tables := true to redis_adbc_scan)";
-      } else if (!options.unmanaged_foreign_indexes && message.find("table \"redis_foreign\".") != string::npos) {
-        message += " (pass foreign_indexes := 'unmanaged' to redis_adbc_scan)";
-      } else if (message.find("ExecuteSchema can't describe result column") != string::npos) {
-        // The scan binds from ExecuteSchema, so reading the executed result's
-        // schema, which the driver suggests, doesn't apply here.
-        message += " (redis_adbc_scan needs the schema before it executes: cast the column in the Redis query, "
-                   "or pass unconstrained_numeric := 'NUMERIC(p,s)')";
-      } else if (!options.unconstrained_numeric.empty() && message.find("numeric field overflow") != string::npos &&
-                 message.find("precision " + to_string(options.unconstrained_precision) + ", scale " +
-                              to_string(options.unconstrained_scale)) != string::npos) {
-        message += " (redis_adbc_scan reads value-dependent NUMERIC results as unconstrained_numeric := '" +
-                   options.unconstrained_numeric +
-                   "': pass a type with more integer digits, or cast the column in the Redis query)";
-      }
-      throw IOException("redis_adbc: %s", message);
+      throw IOException("redis_adbc: %s", DescribeDriverError(std::move(message), options));
     }
   }
 };
@@ -98,7 +129,9 @@ struct RedisSession {
   bool connection_created = false;
   bool statement_created = false;
 
-  void Open(const string &uri, const string &query, const RedisOptions &options) {
+  // Opens a database, connection and statement with no SQL: an ingestion
+  // statement takes its target from statement options instead.
+  void Open(const string &uri, const RedisOptions &options) {
     RedisError error(options);
     error.Check(AdbcDriverRedisInit(ADBC_VERSION_1_1_0, &driver, &error.value));
     error.Check(driver.DatabaseNew(&database, &error.value));
@@ -132,6 +165,11 @@ struct RedisSession {
     error.Check(driver.ConnectionInit(&connection, &database, &error.value));
     error.Check(driver.StatementNew(&connection, &statement, &error.value));
     statement_created = true;
+  }
+
+  void Open(const string &uri, const string &query, const RedisOptions &options) {
+    Open(uri, options);
+    RedisError error(options);
     error.Check(driver.StatementSetSqlQuery(&statement, query.c_str(), &error.value));
   }
 
@@ -155,10 +193,19 @@ struct RedisSession {
   }
 };
 
+// Values for the query's $1, $2, … and ? placeholders, in order, which the
+// driver receives as one Arrow row.
+struct RedisParams {
+  bool bound = false;
+  vector<LogicalType> types;
+  vector<Value> values;
+};
+
 struct RedisBindData : TableFunctionData {
   string uri;
   string query;
   RedisOptions options;
+  RedisParams params;
   vector<LogicalType> types;
   vector<string> names;
 };
@@ -177,15 +224,41 @@ void CheckExternalAccess(ClientContext &context) {
   }
 }
 
-const Value *NamedParameter(TableFunctionBindInput &input, const char *name) {
+// Redis writes commit as the driver runs them: DuckDB's ROLLBACK can't undo
+// them, so they are refused inside an explicit transaction.
+void CheckAutoCommit(ClientContext &context, const char *what) {
+  if (!context.transaction.IsAutoCommit()) {
+    throw TransactionException("%s writes to Redis outside DuckDB's transaction, so ROLLBACK could not undo it: run "
+                               "it in autocommit mode, outside BEGIN ... COMMIT",
+                               what);
+  }
+}
+
+void CheckUri(const string &uri, const char *what) {
+  if (uri.compare(0, 8, "redis://") != 0 && uri.compare(0, 9, "rediss://") != 0) {
+    throw InvalidInputException("%s requires a redis:// or rediss:// URI", what);
+  }
+}
+
+const Value *NamedParameter(TableFunctionBindInput &input, const char *function, const char *name) {
   auto entry = input.named_parameters.find(name);
   if (entry == input.named_parameters.end()) {
     return nullptr;
   }
   if (entry->second.IsNull()) {
-    throw InvalidInputException("redis_adbc_scan %s must not be NULL", name);
+    throw InvalidInputException("%s %s must not be NULL", function, name);
   }
   return &entry->second;
+}
+
+// Reads the URI and SQL arguments of redis_adbc_scan or redis_adbc_execute.
+void BindTarget(TableFunctionBindInput &input, const char *function, string &uri, string &query) {
+  if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+    throw InvalidInputException("%s URI and query must not be NULL", function);
+  }
+  uri = input.inputs[0].GetValue<string>();
+  query = input.inputs[1].GetValue<string>();
+  CheckUri(uri, function);
 }
 
 // Reads unconstrained_numeric: NUMERIC(p,s), DECIMAL(p,s) or DEC(p,s), with
@@ -214,27 +287,84 @@ void ParseUnconstrainedNumeric(const string &value, RedisOptions &options) {
   options.unconstrained_numeric = "NUMERIC(" + to_string(precision) + "," + to_string(scale) + ")";
 }
 
-RedisOptions BindOptions(TableFunctionBindInput &input) {
+RedisOptions BindOptions(TableFunctionBindInput &input, const char *function) {
   RedisOptions options;
-  auto flex = NamedParameter(input, "flex");
+  options.caller = function;
+  auto flex = NamedParameter(input, function, "flex");
   options.flex = flex && BooleanValue::Get(*flex);
-  auto live_tables = NamedParameter(input, "live_tables");
+  auto live_tables = NamedParameter(input, function, "live_tables");
   options.live_tables = live_tables && BooleanValue::Get(*live_tables);
-  auto foreign_indexes = NamedParameter(input, "foreign_indexes");
+  auto foreign_indexes = NamedParameter(input, function, "foreign_indexes");
   auto mode = foreign_indexes ? StringValue::Get(*foreign_indexes) : string("none");
   // The driver's default managed mode copies the HASHes of every new index a
-  // connection discovers; unmanaged mode registers metadata only, so a
-  // read-only scan offers only that.
+  // connection discovers; unmanaged mode registers metadata only, so
+  // redis_adbc offers only that.
   if (mode == "unmanaged") {
     options.unmanaged_foreign_indexes = true;
   } else if (mode != "none") {
-    throw InvalidInputException("redis_adbc_scan foreign_indexes must be 'none' or 'unmanaged'");
+    throw InvalidInputException("%s foreign_indexes must be 'none' or 'unmanaged'", function);
   }
-  auto numeric = NamedParameter(input, "unconstrained_numeric");
+  auto numeric = NamedParameter(input, function, "unconstrained_numeric");
   if (numeric) {
     ParseUnconstrainedNumeric(StringValue::Get(*numeric), options);
   }
   return options;
+}
+
+// Reads params := row(v1, v2, ...): one value per placeholder, in order. Its
+// default, NULL, binds none.
+RedisParams BindParams(TableFunctionBindInput &input, const char *function) {
+  RedisParams params;
+  auto entry = input.named_parameters.find("params");
+  if (entry == input.named_parameters.end() || entry->second.IsNull()) {
+    return params;
+  }
+  auto value = &entry->second;
+  if (!StructType::IsStruct(value->type())) {
+    throw InvalidInputException("%s params must be a row of values, one per placeholder, for example "
+                                "params := row(100, 'US'), not %s",
+                                function, value->type().ToString());
+  }
+  auto &children = StructValue::GetChildren(*value);
+  if (children.empty()) {
+    throw InvalidInputException("%s params must hold at least one value", function);
+  }
+  params.bound = true;
+  for (auto &child : children) {
+    params.types.push_back(child.type());
+    params.values.push_back(child);
+  }
+  return params;
+}
+
+// Binds the parameters to a statement as a one-row Arrow batch named $1, $2, …;
+// the driver matches them by position.
+void BindStatementParams(ClientContext &context, RedisSession &session, const RedisParams &params,
+                         const RedisOptions &options) {
+  if (!params.bound) {
+    return;
+  }
+  vector<string> names;
+  for (idx_t i = 0; i < params.types.size(); i++) {
+    names.push_back("$" + to_string(i + 1));
+  }
+  DataChunk row;
+  row.Initialize(Allocator::Get(context), params.types, 1);
+  row.SetChildCardinality(1);
+  for (idx_t i = 0; i < params.values.size(); i++) {
+    row.data[i].SetValue(0, params.values[i]);
+  }
+  auto properties = context.GetClientProperties();
+  ArrowSchemaWrapper schema;
+  ArrowArrayWrapper values;
+  ArrowConverter::ToArrowSchema(&schema.arrow_schema, params.types, names, properties);
+  ArrowConverter::ToArrowArray(row, &values.arrow_array, properties,
+                               ArrowTypeExtensionData::GetExtensionTypes(context, params.types));
+  // The driver takes the array, and releases the schema once imported, even
+  // when it refuses them; the wrappers release whatever it leaves.
+  RedisError error(options);
+  error.Check(session.driver.StatementBind(&session.statement, &values.arrow_array, &schema.arrow_schema,
+                                           &error.value));
 }
 
 // Reads an Arrow decimal format, "d:precision,scale[,bitwidth]". Anything else
@@ -291,20 +421,17 @@ void CheckDecimals(const ArrowSchema &schema) {
 unique_ptr<FunctionData> RedisBind(ClientContext &context, TableFunctionBindInput &input,
                                   vector<LogicalType> &types, vector<RedisColumnName> &names) {
   CheckExternalAccess(context);
-  if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
-    throw InvalidInputException("redis_adbc_scan URI and query must not be NULL");
-  }
   auto result = make_uniq<RedisBindData>();
-  result->options = BindOptions(input);
-  result->uri = input.inputs[0].GetValue<string>();
-  result->query = input.inputs[1].GetValue<string>();
-  if (result->uri.compare(0, 8, "redis://") != 0 && result->uri.compare(0, 9, "rediss://") != 0) {
-    throw InvalidInputException("redis_adbc_scan requires a redis:// or rediss:// URI");
-  }
+  BindTarget(input, "redis_adbc_scan", result->uri, result->query);
+  result->options = BindOptions(input, "redis_adbc_scan");
+  result->params = BindParams(input, "redis_adbc_scan");
   RedisError error(result->options);
   error.Check(RedisDuckDBValidateReadQuery(result->query.c_str(), &error.value));
   RedisSession session;
   session.Open(result->uri, result->query, result->options);
+  // The driver types a placeholder from its bound value, so the schema it
+  // describes is the one execution with the same values returns.
+  BindStatementParams(context, session, result->params, result->options);
   ArrowSchemaWrapper schema;
   error.Check(session.driver.StatementExecuteSchema(&session.statement, &schema.arrow_schema, &error.value));
   CheckDecimals(schema.arrow_schema);
@@ -325,6 +452,7 @@ unique_ptr<GlobalTableFunctionState> RedisInit(ClientContext &context, TableFunc
   auto &bind = input.bind_data->Cast<RedisBindData>();
   auto result = make_uniq<RedisScanState>();
   result->session.Open(bind.uri, bind.query, bind.options);
+  BindStatementParams(context, result->session, bind.params, bind.options);
   RedisError error(bind.options);
   int64_t affected = -1;
   error.Check(result->session.driver.StatementExecuteQuery(&result->session.statement,
@@ -384,6 +512,452 @@ void RedisScan(ClientContext &context, TableFunctionInput &input, DataChunk &out
   local.chunk_offset += count;
 }
 
+//===--------------------------------------------------------------------===//
+// redis_adbc_execute: one SQL statement, run with ExecuteUpdate
+//===--------------------------------------------------------------------===//
+struct RedisExecuteBindData : TableFunctionData {
+  string uri;
+  string query;
+  RedisOptions options;
+  RedisParams params;
+};
+
+struct RedisExecuteState : GlobalTableFunctionState {
+  int64_t affected = -1;
+  bool emitted = false;
+};
+
+// Runs a blocking driver call on this thread while another thread cancels the
+// statement if DuckDB interrupts the query. A cancelled call returns the
+// driver's error, which says what it could not confirm was written.
+template <class CALL>
+AdbcStatusCode RunCancellable(ClientContext &context, RedisSession &session, CALL call) {
+  std::mutex lock;
+  std::condition_variable changed;
+  bool done = false;
+  std::thread watcher([&] {
+    std::unique_lock<std::mutex> guard(lock);
+    bool cancelled = false;
+    while (!done) {
+      changed.wait_for(guard, REDIS_INTERRUPT_POLL);
+      if (!done && !cancelled && context.IsInterrupted()) {
+        cancelled = true;
+        RedisError error;
+        session.driver.StatementCancel(&session.statement, &error.value);
+      }
+    }
+  });
+  auto status = call();
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    done = true;
+  }
+  changed.notify_all();
+  watcher.join();
+  return status;
+}
+
+unique_ptr<FunctionData> RedisExecuteBind(ClientContext &context, TableFunctionBindInput &input,
+                                         vector<LogicalType> &types, vector<RedisColumnName> &names) {
+  CheckExternalAccess(context);
+  CheckAutoCommit(context, "redis_adbc_execute");
+  auto result = make_uniq<RedisExecuteBindData>();
+  BindTarget(input, "redis_adbc_execute", result->uri, result->query);
+  result->options = BindOptions(input, "redis_adbc_execute");
+  // A statement's row count needs no result columns described.
+  result->options.unconstrained_numeric.clear();
+  result->params = BindParams(input, "redis_adbc_execute");
+  types.push_back(LogicalType::BIGINT);
+  names.emplace_back("rows_affected");
+  return std::move(result);
+}
+
+// Runs the statement once per execution of the query that calls it; binding
+// alone, as in PREPARE or EXPLAIN, runs nothing.
+unique_ptr<GlobalTableFunctionState> RedisExecuteInit(ClientContext &context, TableFunctionInitInput &input) {
+  CheckExternalAccess(context);
+  CheckAutoCommit(context, "redis_adbc_execute");
+  auto &bind = input.bind_data->Cast<RedisExecuteBindData>();
+  auto result = make_uniq<RedisExecuteState>();
+  RedisSession session;
+  session.Open(bind.uri, bind.query, bind.options);
+  BindStatementParams(context, session, bind.params, bind.options);
+  RedisError error(bind.options);
+  auto status = RunCancellable(context, session, [&] {
+    return session.driver.StatementExecuteQuery(&session.statement, nullptr, &result->affected, &error.value);
+  });
+  error.Check(status);
+  return std::move(result);
+}
+
+void RedisExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+  auto &state = input.global_state->Cast<RedisExecuteState>();
+  if (state.emitted) {
+    output.SetChildCardinality(0);
+    return;
+  }
+  state.emitted = true;
+  output.SetChildCardinality(1);
+  // The driver reports -1 when it can't count the rows, as for DDL.
+  output.data[0].SetValue(0, state.affected < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(state.affected));
+}
+
+//===--------------------------------------------------------------------===//
+// COPY ... TO 'redis://...' (FORMAT redis_adbc): the driver's bulk ingestion
+//===--------------------------------------------------------------------===//
+// Batches COPY may queue for the driver before its sink waits.
+constexpr idx_t REDIS_INGEST_QUEUED_BATCHES = 8;
+
+// Hands DuckDB's COPY batches to the driver, which reads them as an Arrow
+// stream on the ingest thread. The stream and the COPY state share it.
+struct RedisIngestChannel {
+  std::mutex lock;
+  std::condition_variable changed;
+  std::deque<ArrowArray> batches;
+  // COPY sent every row.
+  bool input_done = false;
+  // COPY failed or was interrupted: the stream fails, so the driver stops.
+  bool aborted = false;
+  // ExecuteUpdate returned.
+  bool ingest_done = false;
+  vector<LogicalType> types;
+  vector<string> names;
+  ClientProperties properties;
+  string last_error;
+
+  ~RedisIngestChannel() {
+    for (auto &batch : batches) {
+      if (batch.release) {
+        batch.release(&batch);
+      }
+    }
+  }
+};
+
+RedisIngestChannel &IngestChannel(ArrowArrayStream *stream) {
+  return **static_cast<std::shared_ptr<RedisIngestChannel> *>(stream->private_data);
+}
+
+int IngestGetSchema(ArrowArrayStream *stream, ArrowSchema *out) {
+  auto &channel = IngestChannel(stream);
+  try {
+    ArrowConverter::ToArrowSchema(out, channel.types, channel.names, channel.properties);
+    return 0;
+  } catch (std::exception &e) {
+    std::lock_guard<std::mutex> guard(channel.lock);
+    channel.last_error = e.what();
+    return EIO;
+  }
+}
+
+int IngestGetNext(ArrowArrayStream *stream, ArrowArray *out) {
+  auto &channel = IngestChannel(stream);
+  std::unique_lock<std::mutex> guard(channel.lock);
+  channel.changed.wait(guard, [&] { return channel.aborted || channel.input_done || !channel.batches.empty(); });
+  if (channel.aborted) {
+    channel.last_error = "the DuckDB COPY failed or was interrupted";
+    return ECANCELED;
+  }
+  if (channel.batches.empty()) {
+    out->release = nullptr;
+    return 0;
+  }
+  *out = channel.batches.front();
+  channel.batches.pop_front();
+  guard.unlock();
+  channel.changed.notify_all();
+  return 0;
+}
+
+const char *IngestGetLastError(ArrowArrayStream *stream) {
+  auto &channel = IngestChannel(stream);
+  std::lock_guard<std::mutex> guard(channel.lock);
+  return channel.last_error.empty() ? nullptr : channel.last_error.c_str();
+}
+
+void IngestRelease(ArrowArrayStream *stream) {
+  delete static_cast<std::shared_ptr<RedisIngestChannel> *>(stream->private_data);
+  stream->private_data = nullptr;
+  stream->release = nullptr;
+}
+
+struct RedisCopyBindData : TableFunctionData {
+  string uri;
+  string table;
+  string schema;
+  string mode;
+  RedisOptions options;
+  vector<LogicalType> types;
+  vector<string> names;
+};
+
+struct RedisCopyLocalState : LocalFunctionData {};
+
+struct RedisCopyGlobalState : GlobalFunctionData {
+  explicit RedisCopyGlobalState(RedisOptions options_p)
+      : options(std::move(options_p)), channel(std::make_shared<RedisIngestChannel>()) {
+  }
+  ~RedisCopyGlobalState() override {
+    StopIngest();
+    if (error.release) {
+      error.release(&error);
+    }
+  }
+
+  RedisOptions options;
+  RedisSession session;
+  std::shared_ptr<RedisIngestChannel> channel;
+  ClientProperties properties;
+  unordered_map<idx_t, const shared_ptr<ArrowTypeExtensionData>> extension_types;
+  std::thread ingest;
+  // Set by the ingest thread before it sets channel->ingest_done.
+  AdbcStatusCode status = ADBC_STATUS_OK;
+  AdbcError error = {};
+  // Joins the ingest thread once, for concurrent sinks and the finalize.
+  std::mutex finish_lock;
+  bool finished = false;
+  string failure;
+
+  void RunIngest() {
+    AdbcError result = {};
+    int64_t rows = -1;
+    auto code = session.driver.StatementExecuteQuery(&session.statement, nullptr, &rows, &result);
+    {
+      std::lock_guard<std::mutex> guard(channel->lock);
+      status = code;
+      error = result;
+      channel->ingest_done = true;
+    }
+    channel->changed.notify_all();
+  }
+
+  // Stops an ingest that COPY abandons: the stream fails at its next batch,
+  // and a cancel interrupts a driver waiting on Redis.
+  void StopIngest() {
+    if (!ingest.joinable()) {
+      return;
+    }
+    bool running;
+    {
+      std::lock_guard<std::mutex> guard(channel->lock);
+      channel->aborted = true;
+      running = !channel->ingest_done;
+    }
+    channel->changed.notify_all();
+    if (running) {
+      RedisError cancel_error;
+      session.driver.StatementCancel(&session.statement, &cancel_error.value);
+    }
+    ingest.join();
+  }
+
+  // Waits for ExecuteUpdate to return, and throws its error.
+  void FinishIngest(ClientContext &context) {
+    {
+      std::unique_lock<std::mutex> guard(channel->lock);
+      while (!channel->ingest_done) {
+        channel->changed.wait_for(guard, REDIS_INTERRUPT_POLL);
+        if (!channel->ingest_done && context.IsInterrupted()) {
+          throw InterruptException();
+        }
+      }
+    }
+    std::lock_guard<std::mutex> guard(finish_lock);
+    if (!finished) {
+      finished = true;
+      ingest.join();
+      if (status != ADBC_STATUS_OK) {
+        failure = DescribeDriverError(error.message ? error.message : "ADBC operation failed", options);
+      }
+      if (error.release) {
+        error.release(&error);
+      }
+    }
+    if (!failure.empty()) {
+      throw IOException("redis_adbc: %s", failure);
+    }
+  }
+
+  void Push(ClientContext &context, ArrowArray &batch) {
+    std::unique_lock<std::mutex> guard(channel->lock);
+    while (!channel->ingest_done && channel->batches.size() >= REDIS_INGEST_QUEUED_BATCHES) {
+      channel->changed.wait_for(guard, REDIS_INTERRUPT_POLL);
+      if (context.IsInterrupted()) {
+        throw InterruptException();
+      }
+    }
+    if (channel->ingest_done) {
+      // The driver stopped reading, normally because it failed.
+      guard.unlock();
+      FinishIngest(context);
+      throw IOException("redis_adbc: the driver finished ingesting before COPY sent every row");
+    }
+    channel->batches.push_back(batch);
+    batch.release = nullptr;
+    guard.unlock();
+    channel->changed.notify_all();
+  }
+};
+
+const vector<Value> *FindCopyOption(const CopyInfo &info, const char *name) {
+  auto entry = info.options.find(name);
+  return entry == info.options.end() ? nullptr : &entry->second;
+}
+
+string CopyStringOption(const CopyInfo &info, const char *name) {
+  auto values = FindCopyOption(info, name);
+  if (!values) {
+    return string();
+  }
+  if (values->size() != 1 || (*values)[0].IsNull()) {
+    throw InvalidInputException("COPY option %s for FORMAT redis_adbc needs one value", StringUtil::Upper(name));
+  }
+  return (*values)[0].ToString();
+}
+
+bool CopyBoolOption(const CopyInfo &info, const char *name) {
+  auto values = FindCopyOption(info, name);
+  if (!values) {
+    return false;
+  }
+  if (values->empty()) {
+    return true;
+  }
+  if (values->size() != 1 || (*values)[0].IsNull()) {
+    throw InvalidInputException("COPY option %s for FORMAT redis_adbc needs one value", StringUtil::Upper(name));
+  }
+  return BooleanValue::Get((*values)[0].DefaultCastAs(LogicalType::BOOLEAN));
+}
+
+void RedisCopyOptions(ClientContext &, CopyOptionsInput &input) {
+  input.options["table"] = CopyOption(LogicalType::VARCHAR, CopyOptionMode::WRITE_ONLY);
+  input.options["schema"] = CopyOption(LogicalType::VARCHAR, CopyOptionMode::WRITE_ONLY);
+  input.options["mode"] = CopyOption(LogicalType::VARCHAR, CopyOptionMode::WRITE_ONLY);
+  input.options["flex"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
+  input.options["live_tables"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
+}
+
+unique_ptr<FunctionData> RedisCopyBind(ClientContext &context, CopyFunctionBindInput &input,
+                                      const vector<RedisColumnName> &names, const vector<LogicalType> &types) {
+  CheckExternalAccess(context);
+  CheckAutoCommit(context, "COPY ... (FORMAT redis_adbc)");
+  auto result = make_uniq<RedisCopyBindData>();
+  result->uri = input.info.file_path;
+  CheckUri(result->uri, "COPY ... TO (FORMAT redis_adbc)");
+  result->table = CopyStringOption(input.info, "table");
+  if (result->table.empty()) {
+    throw InvalidInputException("COPY ... (FORMAT redis_adbc) needs TABLE, the name of the Redis table to write");
+  }
+  result->schema = CopyStringOption(input.info, "schema");
+  auto mode = StringUtil::Lower(CopyStringOption(input.info, "mode"));
+  if (mode.empty()) {
+    // ADBC's default: fail rather than add to or replace an existing table.
+    mode = "create";
+  }
+  if (mode != "create" && mode != "append" && mode != "replace" && mode != "create_append") {
+    throw InvalidInputException("COPY option MODE for FORMAT redis_adbc must be 'create', 'append', 'replace' or "
+                                "'create_append', not '%s'",
+                                mode);
+  }
+  result->mode = "adbc.ingest.mode." + mode;
+  result->options.caller = "COPY";
+  result->options.unconstrained_numeric.clear();
+  result->options.flex = CopyBoolOption(input.info, "flex");
+  result->options.live_tables = CopyBoolOption(input.info, "live_tables");
+  for (auto &name : names) {
+#ifdef REDIS_ADBC_DUCKDB_V2
+    result->names.push_back(name.GetIdentifierName());
+#else
+    result->names.push_back(name);
+#endif
+  }
+  result->types = types;
+  return std::move(result);
+}
+
+// Starts one ingest per COPY: it binds the stream and runs ExecuteUpdate on
+// the ingest thread, which reads batches as COPY's sinks push them.
+unique_ptr<GlobalFunctionData> RedisCopyInitGlobal(ClientContext &context, FunctionData &bind_p,
+                                                   const string &file_path) {
+  CheckExternalAccess(context);
+  CheckAutoCommit(context, "COPY ... (FORMAT redis_adbc)");
+  auto &bind = bind_p.Cast<RedisCopyBindData>();
+  if (file_path != bind.uri) {
+    // DuckDB names other paths only for its file-splitting options.
+    throw NotImplementedException("COPY ... (FORMAT redis_adbc) writes one Redis table: PARTITION_BY, "
+                                  "PER_THREAD_OUTPUT, FILE_SIZE_BYTES and USE_TMP_FILE are not supported");
+  }
+  auto result = make_uniq<RedisCopyGlobalState>(bind.options);
+  result->properties = context.GetClientProperties();
+  result->extension_types = ArrowTypeExtensionData::GetExtensionTypes(context, bind.types);
+  auto &channel = *result->channel;
+  channel.types = bind.types;
+  channel.names = bind.names;
+  channel.properties = result->properties;
+
+  auto &session = result->session;
+  session.Open(bind.uri, bind.options);
+  RedisError error(bind.options);
+  error.Check(session.driver.StatementSetOption(&session.statement, "adbc.ingest.mode", bind.mode.c_str(),
+                                                &error.value));
+  if (!bind.schema.empty()) {
+    error.Check(session.driver.StatementSetOption(&session.statement, "adbc.ingest.target_db_schema",
+                                                  bind.schema.c_str(), &error.value));
+  }
+  error.Check(session.driver.StatementSetOption(&session.statement, "adbc.ingest.target_table", bind.table.c_str(),
+                                                &error.value));
+  ArrowArrayStream stream = {};
+  stream.get_schema = IngestGetSchema;
+  stream.get_next = IngestGetNext;
+  stream.get_last_error = IngestGetLastError;
+  stream.release = IngestRelease;
+  stream.private_data = new std::shared_ptr<RedisIngestChannel>(result->channel);
+  // The driver takes the stream; one it refuses is left here to release.
+  auto status = session.driver.StatementBindStream(&session.statement, &stream, &error.value);
+  if (stream.release) {
+    stream.release(&stream);
+  }
+  error.Check(status);
+  auto &state = *result;
+  result->ingest = std::thread([&state] { state.RunIngest(); });
+  return std::move(result);
+}
+
+unique_ptr<LocalFunctionData> RedisCopyInitLocal(ExecutionContext &, FunctionData &) {
+  return make_uniq<RedisCopyLocalState>();
+}
+
+void RedisCopySink(ExecutionContext &context, FunctionData &, GlobalFunctionData &gstate_p, LocalFunctionData &,
+                   DataChunk &input) {
+  if (input.size() == 0) {
+    return;
+  }
+  auto &state = gstate_p.Cast<RedisCopyGlobalState>();
+  ArrowArrayWrapper batch;
+  ArrowConverter::ToArrowArray(input, &batch.arrow_array, state.properties, state.extension_types);
+  state.Push(context.client, batch.arrow_array);
+}
+
+void RedisCopyCombine(ExecutionContext &, FunctionData &, GlobalFunctionData &, LocalFunctionData &) {
+}
+
+// Ends the stream and waits for the driver: COPY succeeds only once the
+// ingest has.
+void RedisCopyFinalize(ClientContext &context, FunctionData &, GlobalFunctionData &gstate_p) {
+  auto &state = gstate_p.Cast<RedisCopyGlobalState>();
+  {
+    std::lock_guard<std::mutex> guard(state.channel->lock);
+    state.channel->input_done = true;
+  }
+  state.channel->changed.notify_all();
+  state.FinishIngest(context);
+}
+
+CopyFunctionExecutionMode RedisCopyExecutionMode(bool preserve_insertion_order, bool) {
+  return preserve_insertion_order ? CopyFunctionExecutionMode::REGULAR_COPY_TO_FILE
+                                  : CopyFunctionExecutionMode::PARALLEL_COPY_TO_FILE;
+}
+
 void LoadRedis(ExtensionLoader &loader) {
   TableFunction scan("redis_adbc_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR},
                      RedisScan, RedisBind, RedisInit, RedisInitLocal);
@@ -392,16 +966,47 @@ void LoadRedis(ExtensionLoader &loader) {
   scan.GetSignature().AddKeywordOnly("live_tables", LogicalType::BOOLEAN, Value::BOOLEAN(false));
   scan.GetSignature().AddKeywordOnly("foreign_indexes", LogicalType::VARCHAR, Value("none"));
   scan.GetSignature().AddKeywordOnly("unconstrained_numeric", LogicalType::VARCHAR, Value("NUMERIC(38,16)"));
+  scan.GetSignature().AddKeywordOnly("params", LogicalType::ANY, Value());
 #else
   scan.named_parameters["flex"] = LogicalType::BOOLEAN;
   scan.named_parameters["live_tables"] = LogicalType::BOOLEAN;
   scan.named_parameters["foreign_indexes"] = LogicalType::VARCHAR;
   scan.named_parameters["unconstrained_numeric"] = LogicalType::VARCHAR;
+  scan.named_parameters["params"] = LogicalType::ANY;
 #endif
   scan.projection_pushdown = false;
   scan.filter_pushdown = false;
   loader.RegisterFunction(scan);
-  loader.SetDescription("Read Redis SQL results through an embedded Arrow ADBC driver");
+
+  TableFunction execute("redis_adbc_execute", {LogicalType::VARCHAR, LogicalType::VARCHAR}, RedisExecute,
+                        RedisExecuteBind, RedisExecuteInit);
+#ifdef REDIS_ADBC_DUCKDB_V2
+  execute.GetSignature().AddKeywordOnly("flex", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  execute.GetSignature().AddKeywordOnly("live_tables", LogicalType::BOOLEAN, Value::BOOLEAN(false));
+  execute.GetSignature().AddKeywordOnly("foreign_indexes", LogicalType::VARCHAR, Value("none"));
+  execute.GetSignature().AddKeywordOnly("params", LogicalType::ANY, Value());
+#else
+  execute.named_parameters["flex"] = LogicalType::BOOLEAN;
+  execute.named_parameters["live_tables"] = LogicalType::BOOLEAN;
+  execute.named_parameters["foreign_indexes"] = LogicalType::VARCHAR;
+  execute.named_parameters["params"] = LogicalType::ANY;
+#endif
+  execute.projection_pushdown = false;
+  execute.filter_pushdown = false;
+  loader.RegisterFunction(execute);
+
+  CopyFunction copy("redis_adbc");
+  copy.copy_options = RedisCopyOptions;
+  copy.copy_to_bind = RedisCopyBind;
+  copy.copy_to_initialize_global = RedisCopyInitGlobal;
+  copy.copy_to_initialize_local = RedisCopyInitLocal;
+  copy.copy_to_sink = RedisCopySink;
+  copy.copy_to_combine = RedisCopyCombine;
+  copy.copy_to_finalize = RedisCopyFinalize;
+  copy.execution_mode = RedisCopyExecutionMode;
+  loader.RegisterFunction(copy);
+
+  loader.SetDescription("Read, write and ingest Redis SQL tables through an embedded Arrow ADBC driver");
 }
 } // namespace
 
