@@ -1,6 +1,21 @@
-# Go 1.27.4 matches go/go.mod and requires macOS 13+. Older Go versions in
-# DuckDB's extension build images cannot bootstrap this module themselves.
-# Downloads stay in the build directory and are verified against go.dev hashes.
+# The embedded driver builds with exactly this Go release (GOTOOLCHAIN=local),
+# which must be at least the `go` version in the driver's go/go.mod. Go 1.27
+# requires macOS 13+. Older Go versions in DuckDB's extension build images
+# cannot bootstrap this module themselves. Downloads stay in the build
+# directory and are verified against go.dev hashes.
+set(REDIS_GO_VERSION 1.27.5)
+file(STRINGS "${REDIS_ADBC_DRIVER_DIR}/go.mod" REDIS_GO_MOD_DIRECTIVE REGEX "^go [0-9]")
+string(REGEX REPLACE "^go ([0-9.]+).*" "\\1" REDIS_GO_REQUIRED "${REDIS_GO_MOD_DIRECTIVE}")
+if(NOT REDIS_GO_REQUIRED MATCHES "^[0-9]+(\\.[0-9]+)*$")
+  message(FATAL_ERROR "Cannot read the go directive of ${REDIS_ADBC_DRIVER_DIR}/go.mod")
+endif()
+if(REDIS_GO_REQUIRED VERSION_GREATER REDIS_GO_VERSION)
+  message(FATAL_ERROR
+    "The driver's go.mod requires Go ${REDIS_GO_REQUIRED}, but "
+    "duckdb-extension/go-toolchain.cmake pins Go ${REDIS_GO_VERSION}. Pin that "
+    "Go release and its go.dev SHA-256 hashes there.")
+endif()
+
 include(FetchContent)
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
   set(REDIS_GO_OS darwin)
@@ -16,12 +31,12 @@ elseif(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
 else()
   message(FATAL_ERROR "Unsupported Go build host: ${CMAKE_HOST_SYSTEM_PROCESSOR}")
 endif()
-set(REDIS_GO_HASH_darwin_amd64 2b799377704ef12db39bd254995d5c348c9cc8d86562ca817724390e56c38f43)
-set(REDIS_GO_HASH_darwin_arm64 91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4)
-set(REDIS_GO_HASH_linux_amd64 7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840)
-set(REDIS_GO_HASH_linux_arm64 3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92)
+set(REDIS_GO_HASH_darwin_amd64 830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597)
+set(REDIS_GO_HASH_darwin_arm64 fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0)
+set(REDIS_GO_HASH_linux_amd64 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91)
+set(REDIS_GO_HASH_linux_arm64 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb)
 FetchContent_Declare(redis_go
-  URL "https://go.dev/dl/go1.27.4.${REDIS_GO_OS}-${REDIS_GO_HOST_ARCH}.tar.gz"
+  URL "https://go.dev/dl/go${REDIS_GO_VERSION}.${REDIS_GO_OS}-${REDIS_GO_HOST_ARCH}.tar.gz"
   URL_HASH "SHA256=${REDIS_GO_HASH_${REDIS_GO_OS}_${REDIS_GO_HOST_ARCH}}")
 FetchContent_MakeAvailable(redis_go)
 set(REDIS_GO_EXECUTABLE "${redis_go_SOURCE_DIR}/bin/go")

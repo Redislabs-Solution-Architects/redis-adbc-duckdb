@@ -387,6 +387,22 @@ def driver_detects_flex(library, uri):
             return False
 
 
+def driver_reads_live_tables_in_flex(library, uri):
+    """Whether the driver under test supports live tables in Flex mode.
+
+    Drivers up to v0.0.35 refuse adbc.redis.live_tables in Flex mode when a
+    connection opens. From v0.0.36 Flex mode creates and reads live HASH tables.
+    """
+    db_kwargs = {"uri": uri, "adbc.redis.flex": "true", "adbc.redis.live_tables": "true"}
+    try:
+        with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True):
+            return True
+    except adbc_driver_manager.Error as error:
+        if "Flex mode does not support live tables" not in str(error):
+            raise
+        return False
+
+
 def flex():
     """Read a table created in the driver's Flex mode."""
     uri = os.environ["REDIS_FLEX_URI"]
@@ -428,7 +444,8 @@ def flex_table_modes():
     The application writes its HASHes and its own Search index with redis-py,
     which works with every driver (v0.0.32 can't create unmanaged collections
     in Flex mode: its row-discovery index has a TAG NOINDEX field, which Flex
-    disk indexes reject). Live tables are refused in Flex mode.
+    disk indexes reject). Drivers up to v0.0.35 refuse live tables in Flex mode;
+    flex_live_tables() reads them with later drivers.
     """
     uri = os.environ["REDIS_FLEX_URI"]
     library = os.environ["REDIS_ADBC_LIBRARY"]
@@ -466,14 +483,19 @@ def flex_table_modes():
             # The driver detects Flex at connect, so foreign_indexes alone reads the index.
             unset = f"redis_adbc_scan({literal(uri)}, {literal(table)}, foreign_indexes := 'unmanaged')"
             assert run(f"SELECT count(*) FROM {unset}") == [[str(ROWS)]]
-        # Live tables are refused in Flex mode, before any table is read: with
-        # flex := true, and also without it on drivers that detect Flex.
-        run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', flex := true, live_tables := true)",
-            error="Flex mode does not support live tables")
-        if detects:
-            run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', live_tables := true)",
+        scenarios = 6 if detects else 5
+        if not driver_reads_live_tables_in_flex(library, uri):
+            # Drivers up to v0.0.35 refuse live tables in Flex mode, before any
+            # table is read: with flex := true, and also without it on drivers
+            # that detect Flex.
+            run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', flex := true, live_tables := true)",
                 error="Flex mode does not support live tables")
-        print(f"{8 if detects else 6} Flex table-mode CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+            scenarios += 1
+            if detects:
+                run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT 1', live_tables := true)",
+                    error="Flex mode does not support live tables")
+                scenarios += 1
+        print(f"{scenarios} Flex table-mode CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
     finally:
         # The application's HASHes and index go first, then the foreign registration.
         for keys in batched(app.scan_iter(f"{prefix}*", count=1000), 1000):
@@ -482,6 +504,53 @@ def flex_table_modes():
         with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=foreign_kwargs, autocommit=True) as foreign:
             with foreign.cursor() as foreign_cur:
                 foreign_cur.execute(f"DROP TABLE IF EXISTS redis_foreign.{index}")
+
+
+def flex_live_tables():
+    """Read a live HASH table created in Flex mode (drivers from v0.0.36).
+
+    Its driver-owned index is plain, as Search on Flex requires. The scan reads
+    the application's HASHes with flex := true, live_tables := true, and with
+    live_tables := true alone on drivers that detect Flex.
+    """
+    uri = os.environ["REDIS_FLEX_URI"]
+    library = os.environ["REDIS_ADBC_LIBRARY"]
+    suffix = uuid.uuid4().hex
+    name = "duckdb_flex_live_" + suffix
+    prefix = f"duckdb:flex:live:{suffix}:"
+    run = cli_runner()
+    app = application_client(uri)
+    detects = driver_detects_flex(library, uri)
+    db_kwargs = {"uri": uri, "adbc.redis.flex": "true", "adbc.redis.live_tables": "true"}
+
+    with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.adbc_statement.set_options(**{"adbc.redis.ingest.live_source": json.dumps({"prefix": prefix})})
+            cur.adbc_ingest(name, keyed_fixture(prefix), mode="create", db_schema_name="redis_live")
+            table = f"SELECT * FROM redis_live.{name}"
+            source = f"redis_adbc_scan({literal(uri)}, {literal(table)}, flex := true, live_tables := true)"
+            try:
+                check_fixture(run, source)
+                assert run(f"SELECT count(*),sum(id) FROM {source}") == [[str(ROWS), str(ROWS * (ROWS - 1) // 2)]]
+                remote = literal(f"SELECT __key, label FROM redis_live.{name} WHERE id = 42")
+                assert run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, {remote}, flex := true, live_tables := true)") == [[f"{prefix}42", "row-42-é"]]
+                # Scans read the application's HASHes, so a direct write shows in the next scan.
+                app.hset(f"{prefix}42", "label", "app-write")
+                assert run(f"SELECT label FROM {source} WHERE id=42") == [["app-write"]]
+                # redis_live needs the opt-in; the error names the DuckDB parameter.
+                run(f"SELECT count(*) FROM redis_adbc_scan({literal(uri)}, {literal(table)}, flex := true)", error="pass live_tables := true to redis_adbc_scan")
+                scenarios = 6
+                if detects:
+                    # The driver detects Flex at connect, so live_tables alone reads the table.
+                    unset = f"redis_adbc_scan({literal(uri)}, {literal(table)}, live_tables := true)"
+                    assert run(f"SELECT count(*) FROM {unset}") == [[str(ROWS)]]
+                    scenarios += 1
+                print(f"{scenarios} Flex live-table CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
+            finally:
+                # DELETE removes the application HASHes; DROP then unregisters the
+                # table and removes its driver-owned index.
+                cur.execute(f"DELETE FROM redis_live.{name}")
+                cur.execute(f"DROP TABLE redis_live.{name}")
 
 
 def bound_params():
@@ -542,3 +611,5 @@ if __name__ == "__main__":
     if os.environ.get("REDIS_FLEX_URI"):
         flex()
         flex_table_modes()
+        if driver_reads_live_tables_in_flex(os.environ["REDIS_ADBC_LIBRARY"], os.environ["REDIS_FLEX_URI"]):
+            flex_live_tables()

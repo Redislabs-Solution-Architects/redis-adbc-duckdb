@@ -74,12 +74,14 @@ SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'S
 ----
 connection refused
 
-# The embedded driver receives the option: it refuses live tables in Flex mode before dialing.
-# Match the message of v0.0.32 ("experimental Flex mode ...") and later drivers.
+# The embedded driver receives both options. Drivers v0.0.32 to v0.0.35 refuse
+# live tables in Flex mode before dialing (v0.0.32's message starts
+# "experimental Flex mode ..."); from v0.0.36 Flex mode supports them, so the
+# scan gets as far as dialing.
 statement error
 SELECT * FROM redis_adbc_scan('redis://u:p@127.0.0.1:1/0?dial_timeout=100ms', 'SELECT 1', flex := true, live_tables := true);
 ----
-Flex mode does not support live tables
+<REGEX>:.*(Flex mode does not support live tables|connection refused).*
 
 # Foreign-index discovery is a keyword-only VARCHAR. Only the unmanaged mode,
 # which registers metadata and copies no HASHes, is offered.

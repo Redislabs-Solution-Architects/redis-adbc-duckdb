@@ -279,8 +279,9 @@ def test_unmanaged_tables_and_foreign_indexes(db, uri, app, unmanaged_data):
     ("live_tables := 'maybe'", "Could not convert"),
     ("foreign_indexes := NULL", "foreign_indexes must not be NULL"),
     ("foreign_indexes := 'managed'", "foreign_indexes must be 'none' or 'unmanaged'"),
-    # The embedded driver receives live_tables and refuses it in Flex mode before dialing.
-    ("flex := true, live_tables := true", "Flex mode does not support live tables"),
+    # The embedded driver receives both options. Drivers up to v0.0.35 refuse
+    # live tables in Flex mode before dialing; later drivers support them and dial.
+    ("flex := true, live_tables := true", "Flex mode does not support live tables|connection refused"),
 ])
 def test_invalid_table_mode_options(db, option, error):
     with pytest.raises(duckdb.Error, match=error):
