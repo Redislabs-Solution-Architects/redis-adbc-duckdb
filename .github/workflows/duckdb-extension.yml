@@ -137,7 +137,8 @@ jobs:
       # Redis Flex checks for redis_adbc_scan(..., flex := true), which selects
       # the embedded driver's adbc.redis.flex mode, and for the
       # table modes on Flex: an application index read as an unmanaged foreign
-      # index, and live tables refused. They run after the RAM cluster is
+      # index, and live tables (refused by drivers up to v0.0.35, created and
+      # read from v0.0.36). They run after the RAM cluster is
       # removed, so the runner hosts one Redis Software cluster at a time, in
       # its own Compose project. flex-setup.sh applies
       # and verifies 4x QPF and adds REDIS_FLEX_URI and SSL_CERT_FILE to the
