@@ -52,7 +52,7 @@ def data(uri):
                 "amount": pa.array([decimal.Decimal("123.45")] * 10003, type=pa.decimal128(12, 2)),
                 "day": pa.array([datetime.date(2026, 10, 20)] * 10003, type=pa.date32()),
             })
-            cur.adbc_ingest(name, batch, mode="create")
+            cur.adbc_ingest(name, batch, mode="create", db_schema_name="public")
             try:
                 yield name, batch
             finally:
@@ -78,7 +78,7 @@ def flex_data(flex_uri):
                 "id": pa.array(range(2003), type=pa.int64()),
                 "label": [None if i % 17 == 0 else f"row-{i}-é" for i in range(2003)],
             })
-            cur.adbc_ingest(name, batch, mode="create")
+            cur.adbc_ingest(name, batch, mode="create", db_schema_name="public")
             try:
                 yield name, batch
             finally:

@@ -112,12 +112,13 @@ struct RedisSession {
     database_created = true;
     error.Check(driver.DatabaseSetOption(&database, "uri", uri.c_str(), &error.value));
     error.Check(driver.DatabaseSetOption(&database, "adbc.redis.stream_results", "true", &error.value));
+    // Keep unqualified queries in public and require opt-in for live tables.
+    error.Check(driver.DatabaseSetOption(&database, "adbc.redis.default_schema", "public", &error.value));
+    error.Check(driver.DatabaseSetOption(&database, "adbc.redis.live_tables",
+                                         options.live_tables ? "true" : "false", &error.value));
     if (options.flex) {
       // Users who may not run the driver's detection need it on every open.
       error.Check(driver.DatabaseSetOption(&database, "adbc.redis.flex", "true", &error.value));
-    }
-    if (options.live_tables) {
-      error.Check(driver.DatabaseSetOption(&database, "adbc.redis.live_tables", "true", &error.value));
     }
     if (options.unmanaged_foreign_indexes) {
       // Select the mode before enabling discovery. A scan registers only the
