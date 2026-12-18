@@ -95,7 +95,7 @@ def main():
 
     with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.adbc_ingest(name, fixture_table(), mode="create")
+            cur.adbc_ingest(name, fixture_table(), mode="create", db_schema_name="public")
             source = f"redis_adbc_scan({literal(uri)}, 'SELECT * FROM public.{name}')"
             try:
                 check_fixture(run, source)
@@ -109,7 +109,8 @@ def main():
                 run(f"SET enable_external_access=false; SELECT * FROM {source}", error="enable_external_access")
                 run(f"SELECT * FROM redis_adbc_scan({literal(uri)}, 'SELECT CASE WHEN id=3000 THEN 1/0 ELSE id END AS n FROM public.{name}')", error="division by zero")
                 assert run(f"PREPARE q AS SELECT * FROM redis_adbc_scan({literal(uri)},'SELECT 42 AS n'); EXECUTE q; EXECUTE q") == [["42"], ["42"]]
-                assert run(f"SELECT count(*) FROM {source}") == [[str(ROWS)]]
+                by_default_schema = f"redis_adbc_scan({literal(uri)}, 'SELECT * FROM {name}')"
+                assert run(f"SELECT count(*) FROM {by_default_schema}") == [[str(ROWS)]]
                 print(f"13 CLI scenarios passed; physical types and every value in {ROWS:,} rows verified")
             finally:
                 cur.execute(f"DROP TABLE public.{name}")
@@ -162,7 +163,8 @@ def decimal_results():
 
     with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.adbc_ingest(name, pa.table({"v": pa.array([big] * 3, type=pa.int64())}), mode="create")
+            cur.adbc_ingest(name, pa.table({"v": pa.array([big] * 3, type=pa.int64())}),
+                            mode="create", db_schema_name="public")
             try:
                 run(f"SELECT * FROM {scan(f'SELECT CAST(v AS NUMERIC(76,0)) AS s FROM public.{name}')}",
                     error='redis_adbc_scan column "s" is NUMERIC(76,0), which the driver returns as Arrow decimal256 '
@@ -413,7 +415,7 @@ def flex():
 
     with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs=db_kwargs, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.adbc_ingest(name, fixture_table(), mode="create")
+            cur.adbc_ingest(name, fixture_table(), mode="create", db_schema_name="public")
             table = f"SELECT * FROM public.{name}"
             source = f"redis_adbc_scan({literal(uri)}, {literal(table)}, flex := true)"
             try:
@@ -566,7 +568,7 @@ def bound_params():
 
     with adbc_driver_manager.dbapi.connect(driver=library, db_kwargs={"uri": uri}, autocommit=True) as conn:
         with conn.cursor() as cur:
-            cur.adbc_ingest(name, fixture_table(), mode="create")
+            cur.adbc_ingest(name, fixture_table(), mode="create", db_schema_name="public")
             try:
                 by_id = f"SELECT label, id FROM public.{name} WHERE id = $1"
                 assert run(f"SELECT * FROM {scan(by_id, 'row(42)')}") == [["row-42-é", "42"]]
