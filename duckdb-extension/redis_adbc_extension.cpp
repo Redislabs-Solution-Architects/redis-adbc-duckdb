@@ -135,6 +135,16 @@ struct RedisSession {
                                            options.unconstrained_numeric.c_str(), &error.value));
     }
     error.Check(driver.DatabaseInit(&database, &error.value));
+    // Set the integration before ConnectionInit opens Redis sockets. Older
+    // drivers reject unknown options, so use a separate error for this call.
+    {
+      RedisError identity_error(options);
+      auto status = driver.DatabaseSetOption(&database, "adbc.redis.client_integration", "duckdb",
+                                             &identity_error.value);
+      if (status != ADBC_STATUS_NOT_IMPLEMENTED) {
+        identity_error.Check(status);
+      }
+    }
     error.Check(driver.ConnectionNew(&connection, &error.value));
     connection_created = true;
     error.Check(driver.ConnectionInit(&connection, &database, &error.value));

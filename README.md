@@ -134,6 +134,14 @@ required symbols as configured by its extension build tools.
   it. Execution opens a fresh connection and checks that the result schema
   still matches. A prepared statement can execute repeatedly. There is no
   snapshot spanning schema discovery and execution.
+- When the embedded driver supports client identity, it sends Redis
+  [`CLIENT SETINFO`](https://redis.io/docs/latest/commands/client-setinfo/)
+  during schema discovery and execution. For example, `LIB-NAME` can be
+  `adbc-redis(go-redis,managed,duckdb)` or
+  `adbc-redis(arrow,unmanaged,duckdb)`, depending on the transport and the
+  driver's connection mode. `LIB-VER` is the embedded driver's release version
+  or `development` for an untagged driver override. Redis records the metadata
+  when the scan's ACL user has `+client|setinfo`.
 - Arrow batches are streamed, including NULLs and supported decimal/date types.
   Each scan has one consumer thread and owns its connection. LIMIT/close and
   errors release the Arrow stream, statement, connection, and database.

@@ -16,6 +16,29 @@ endif()
 include(duckdb-extension/go-toolchain.cmake)
 find_package(Threads REQUIRED)
 
+# Use the embedded driver's release for ADBC metadata and Redis CLIENT SETINFO.
+# A shallow submodule may have no tags. In that case the extension version
+# identifies the driver only if the source matches the recorded submodule pin.
+set(REDIS_GO_VERSION_FLAGS "")
+if(GIT_EXECUTABLE)
+  execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${REDIS_ADBC_DRIVER_DIR}"
+                  describe --tags --exact-match --match "v[0-9]*" HEAD
+                  OUTPUT_VARIABLE REDIS_DRIVER_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(NOT REDIS_DRIVER_VERSION)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${REDIS_ADBC_DRIVER_DIR}" rev-parse --verify HEAD
+                    OUTPUT_VARIABLE REDIS_DRIVER_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --verify HEAD:driver
+                    OUTPUT_VARIABLE REDIS_PINNED_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(REDIS_DRIVER_REVISION AND REDIS_DRIVER_REVISION STREQUAL REDIS_PINNED_REVISION)
+      string(REGEX MATCH "^v[0-9]+\\.[0-9]+\\.[0-9]+" REDIS_DRIVER_VERSION
+             "${DUCKDB_EXTENSION_REDIS_ADBC_EXT_VERSION}")
+    endif()
+  endif()
+  if(REDIS_DRIVER_VERSION MATCHES "^v[0-9]+\\.[0-9]+\\.[0-9]+$")
+    set(REDIS_GO_VERSION_FLAGS "-X github.com/adbc-drivers/driverbase-go/driverbase.infoDriverVersion=${REDIS_DRIVER_VERSION}")
+  endif()
+endif()
+
 # The driver and Go runtime are embedded in the extension: no driver manager,
 # manifest, separate driver library, or adbc_scanner installation is required
 # at runtime. The static extension and macOS link the driver as a Go archive.
@@ -35,7 +58,7 @@ add_custom_command(
           "MACOSX_DEPLOYMENT_TARGET=15.0"
           "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
           "${REDIS_GO_EXECUTABLE}" build -buildmode=c-archive -tags driverlib,duckdb
-          -trimpath -o "${REDIS_GO_ARCHIVE}" ./pkg
+          -trimpath "-ldflags=${REDIS_GO_VERSION_FLAGS}" -o "${REDIS_GO_ARCHIVE}" ./pkg
   WORKING_DIRECTORY "${REDIS_ADBC_DRIVER_DIR}"
   DEPENDS ${REDIS_GO_SOURCES} "${REDIS_ADBC_DRIVER_DIR}/go.mod" "${REDIS_ADBC_DRIVER_DIR}/go.sum"
   COMMENT "Building the embedded Redis ADBC driver and Go runtime")
@@ -51,7 +74,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "GOARCH=${REDIS_GO_ARCH}" "GOTOOLCHAIN=local"
             "CC=${CMAKE_C_COMPILER}" "CXX=${CMAKE_CXX_COMPILER}"
             "${REDIS_GO_EXECUTABLE}" build -buildmode=c-shared -tags driverlib,duckdb
-            -trimpath "-ldflags=-s -w" -o "${REDIS_GO_SHARED}" ./pkg
+            -trimpath "-ldflags=-s -w ${REDIS_GO_VERSION_FLAGS}" -o "${REDIS_GO_SHARED}" ./pkg
     COMMAND "${CMAKE_COMMAND}" "-DBINARY=${REDIS_GO_SHARED}" -DTLS_LIMIT=512 -P "${REDIS_TLS_CHECK}"
     WORKING_DIRECTORY "${REDIS_ADBC_DRIVER_DIR}"
     DEPENDS ${REDIS_GO_SOURCES} "${REDIS_ADBC_DRIVER_DIR}/go.mod" "${REDIS_ADBC_DRIVER_DIR}/go.sum"
